@@ -1,5 +1,6 @@
 import re
 import time
+from http.cookiejar import Cookie
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlparse
@@ -161,13 +162,54 @@ def _jar_signature(jar: Cookies) -> frozenset[tuple[str, str]]:
     return frozenset((str(c.name), str(c.value)) for c in jar.jar)
 
 
+def _jar_set(
+    jar: Cookies,
+    name: str,
+    value: str,
+    domain: str,
+    path: str = _COOKIE_PATH,
+    secure: bool = True,
+) -> None:
+    """Set a cookie while keeping ``__Host-`` cookies host-only."""
+    if name.startswith("__Host-"):
+        host = str(domain or "").strip()
+        if not host or host.lstrip(".").lower() == _DOMAIN_NAME:
+            host = "accounts.google.com"
+        elif host.startswith("."):
+            host = host[1:]
+        jar.jar.set_cookie(
+            Cookie(
+                version=0,
+                name=name,
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=host,
+                domain_specified=False,
+                domain_initial_dot=False,
+                path="/",
+                path_specified=True,
+                secure=True,
+                expires=None,
+                discard=True,
+                comment=None,
+                comment_url=None,
+                rest={"HttpOnly": ""},
+                rfc2109=False,
+            )
+        )
+        return
+    jar.set(name, value, domain=domain, path=path, secure=secure)
+
+
 def _to_jar(base_cookies: dict | Cookies) -> Cookies:
     """Normalize user provided cookies into a `Cookies` jar, dropping expired/empty ones."""
     jar = Cookies()
     if isinstance(base_cookies, Cookies):
         for cookie in base_cookies.jar:
             if cookie.value and not cookie.is_expired():
-                jar.set(
+                _jar_set(
+                    jar,
                     str(cookie.name),
                     str(cookie.value),
                     domain=cookie.domain,
@@ -177,10 +219,13 @@ def _to_jar(base_cookies: dict | Cookies) -> Cookies:
     else:
         for name, value in base_cookies.items():
             if value:
-                jar.set(
+                _jar_set(
+                    jar,
                     name,
                     value,
-                    domain=_COOKIE_DOMAIN,
+                    domain=(
+                        "accounts.google.com" if name.startswith("__Host-") else _COOKIE_DOMAIN
+                    ),
                     path=_COOKIE_PATH,
                     secure=True,
                 )
@@ -236,14 +281,18 @@ def _load_cached_jar(
             continue
 
         raw_domain = cookie.get("domain")
-        domain = raw_domain if isinstance(raw_domain, str) and raw_domain else _COOKIE_DOMAIN
+        domain = (
+            raw_domain
+            if isinstance(raw_domain, str) and raw_domain
+            else ("accounts.google.com" if name.startswith("__Host-") else _COOKIE_DOMAIN)
+        )
         normalized_domain = domain.lstrip(".").lower()
         if normalized_domain != _DOMAIN_NAME and not normalized_domain.endswith(f".{_DOMAIN_NAME}"):
             continue
         raw_path = cookie.get("path")
         path = raw_path if isinstance(raw_path, str) and raw_path else _COOKIE_PATH
         try:
-            result.set(name, value, domain=domain, path=path, secure=True)
+            _jar_set(result, name, value, domain=domain, path=path, secure=True)
         except Exception:
             continue
 
@@ -265,14 +314,18 @@ def _jar_from_browser_cookies(cookie_list: list[dict]) -> Cookies:
         value = cookie.get("value")
         if not name or not value:
             continue
-        domain = str(cookie.get("domain") or _COOKIE_DOMAIN)
+        domain = str(
+            cookie.get("domain")
+            or ("accounts.google.com" if str(name).startswith("__Host-") else _COOKIE_DOMAIN)
+        )
         normalized_domain = domain.lstrip(".").lower()
         if normalized_domain != "google.com" and not normalized_domain.endswith(".google.com"):
             continue
         expires = cookie.get("expires")
         if isinstance(expires, (int, float)) and expires and expires < now:
             continue
-        jar.set(
+        _jar_set(
+            jar,
             str(name),
             str(value),
             domain=domain,
@@ -292,7 +345,8 @@ def _fill_missing(jar: Cookies, extra: Cookies) -> Cookies:
     known = {str(c.name) for c in jar.jar}
     for cookie in extra.jar:
         if str(cookie.name) not in known:
-            merged.set(
+            _jar_set(
+                merged,
                 str(cookie.name),
                 str(cookie.value),
                 domain=cookie.domain,

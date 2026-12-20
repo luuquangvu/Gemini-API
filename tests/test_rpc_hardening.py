@@ -843,6 +843,17 @@ class TestCookieJar(unittest.TestCase):
         assert domains["COMPASS"] == ".gemini.google.com"
         assert domains["SID"] == ".google.com"
 
+    def test_host_prefixed_cookie_header_preserves_host_only_domain(self):
+        client = GeminiClient(cookies="__Secure-1PSID=psid; __Host-GAPS=gaps")
+
+        host_cookie = next(cookie for cookie in client._cookies.jar if cookie.name == "__Host-GAPS")
+        assert host_cookie.domain == "accounts.google.com"
+        assert host_cookie.domain_specified is False
+        jar_keys = client._cookies.jar.__dict__["_cookies"]
+        assert "accounts.google.com" in jar_keys
+        assert "" not in jar_keys
+        assert client._google_cookie_values()["__Host-GAPS"] == "gaps"
+
     def test_a_mapping_builds_a_domain_aware_jar(self):
         client = GeminiClient(cookies={"__Secure-1PSID": "psid", "OSID": "osid"})
 
@@ -1517,6 +1528,165 @@ class TestBrowserCacheLookup(unittest.IsolatedAsyncioTestCase):
                     await session.client.close()
 
 
+class TestSidecarCookieSync(unittest.IsolatedAsyncioTestCase):
+    async def test_sidecar_cookie_export_updates_canonical_jar_and_preserves_attributes(self):
+        client = GeminiClient(cookies="__Secure-1PSID=psid; SIDCC=old; OSID=old-osid")
+        init_session = _init_session()
+        init_session.client.cookies.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+        init_session.client.cookies.set("SIDCC", "old", domain=".google.com", secure=True)
+        init_session.client.cookies.set("OSID", "old-osid", domain="gemini.google.com", secure=True)
+        client.client = init_session.client
+        client._cookies = Cookies(init_session.client.cookies)
+        client._cookie_snapshot = client._google_cookie_values()
+        provider = MagicMock()
+        provider.take_exported_cookies.return_value = [
+            {"name": "SIDCC", "value": "new", "domain": ".google.com", "path": "/"},
+            {"name": "NID", "value": "nid", "domain": ".google.com", "path": "/"},
+            {"name": "OSID", "value": "new-osid", "domain": "gemini.google.com", "path": "/"},
+            {"name": "EMPTY", "value": "", "domain": ".google.com", "path": "/"},
+            {"name": "BAD", "value": "bad", "domain": "evil.com", "path": "/"},
+            {"name": "EXPIRED", "value": "old", "domain": ".google.com", "path": "/", "expires": 1},
+        ]
+
+        with patch("gemini_webapi.client.save_cookies") as save:
+            await client._sync_sidecar_cookies(provider)
+
+        assert extract_cookie_value(client.client.cookies, "SIDCC") == "new"
+        assert extract_cookie_value(client.client.cookies, "NID") == "nid"
+        assert extract_cookie_value(client.client.cookies, "OSID") == "new-osid"
+        assert extract_cookie_value(client.client.cookies, "EMPTY") is None
+        assert extract_cookie_value(client.client.cookies, "BAD") is None
+        assert extract_cookie_value(client.client.cookies, "EXPIRED") is None
+        osid = next(cookie for cookie in client.client.cookies.jar if cookie.name == "OSID")
+        assert osid.domain == "gemini.google.com"
+        save.assert_called_once()
+        assert save.call_args.kwargs["previous"].get("SIDCC") == "old"
+        assert client._google_cookie_values()["NID"] == "nid"
+
+    def _client_with_jar(self, *cookies: tuple[str, str, str]):
+        client = GeminiClient(cookies="__Secure-1PSID=psid")
+        init_session = _init_session()
+        init_session.client.cookies.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+        for name, value, domain in cookies:
+            init_session.client.cookies.set(name, value, domain=domain, secure=True)
+        client.client = init_session.client
+        client._cookies = Cookies(init_session.client.cookies)
+        client._cookie_snapshot = client._google_cookie_values()
+        return client
+
+    async def test_sidecar_export_does_not_overwrite_newer_python_cookie(self):
+        client = self._client_with_jar(("SIDCC", "old", ".google.com"))
+        baseline = client._google_cookie_baseline()
+        sidcc = next(c for c in client.cookies.jar if c.name == "SIDCC")
+        sidcc.value = "newer"
+        provider = MagicMock()
+        provider.take_exported_cookies.return_value = [
+            {"name": "SIDCC", "value": "stale-sidecar", "domain": ".google.com", "path": "/"}
+        ]
+
+        with patch("gemini_webapi.client.save_cookies") as save:
+            changed = await client._sync_sidecar_cookies(provider, baseline=baseline)
+
+        assert changed is False
+        assert sidcc.value == "newer"
+        save.assert_not_called()
+
+    async def test_sidecar_export_updates_duplicate_name_across_domains(self):
+        client = self._client_with_jar(
+            ("DUP", "first", ".google.com"),
+            ("DUP", "second", "gemini.google.com"),
+        )
+        baseline = client._google_cookie_baseline()
+        provider = MagicMock()
+        provider.take_exported_cookies.return_value = [
+            {
+                "name": "DUP",
+                "value": "second-new",
+                "domain": "gemini.google.com",
+                "path": "/",
+            }
+        ]
+
+        with patch("gemini_webapi.client.save_cookies") as save:
+            changed = await client._sync_sidecar_cookies(provider, baseline=baseline)
+
+        assert changed is True
+        values = {c.domain: c.value for c in client.cookies.jar if c.name == "DUP"}
+        assert values[".google.com"] == "first"
+        assert values["gemini.google.com"] == "second-new"
+        save.assert_called_once()
+
+    async def test_sidecar_export_replaces_expired_cookie_and_handles_host_cookie(self):
+        client = self._client_with_jar(
+            ("NID", "expired-nid", ".google.com"),
+            ("SIDCC", "persistent", ".google.com"),
+        )
+        baseline = client._google_cookie_baseline()
+        nid = next(c for c in client.cookies.jar if c.name == "NID")
+        nid.expires = 1
+        sidcc = next(c for c in client.cookies.jar if c.name == "SIDCC")
+        sidcc.expires = int(time.time() + 1000)
+        provider = MagicMock()
+        provider.take_exported_cookies.return_value = [
+            {
+                "name": "NID",
+                "value": "fresh-nid",
+                "domain": ".google.com",
+                "path": "/",
+                "expires": time.time() + 1000,
+            },
+            {
+                "name": "SIDCC",
+                "value": "session-sidcc",
+                "domain": ".google.com",
+                "path": "/",
+                "expires": -1,
+            },
+            {
+                "name": "__Host-GAPS",
+                "value": "gaps",
+                "domain": "accounts.google.com",
+                "path": "/",
+                "secure": True,
+            },
+        ]
+
+        with patch("gemini_webapi.client.save_cookies") as save:
+            changed = await client._sync_sidecar_cookies(provider, baseline=baseline)
+
+        assert changed is True
+        assert extract_cookie_value(client.cookies, "NID") == "fresh-nid"
+        fresh_nid = next(c for c in client.cookies.jar if c.name == "NID")
+        assert fresh_nid.expires is not None
+        assert fresh_nid.expires > time.time()
+        fresh_sidcc = next(c for c in client.cookies.jar if c.name == "SIDCC")
+        assert fresh_sidcc.value == "session-sidcc"
+        assert fresh_sidcc.expires is None
+        host_cookie = next(c for c in client.cookies.jar if c.name == "__Host-GAPS")
+        assert host_cookie.domain == "accounts.google.com"
+        assert host_cookie.domain_specified is False
+        jar_keys = client.cookies.jar.__dict__["_cookies"]
+        assert "accounts.google.com" in jar_keys
+        assert "" not in jar_keys
+        assert client._google_cookie_values()["__Host-GAPS"] == "gaps"
+        save.assert_called_once()
+
+    async def test_failed_cache_save_keeps_previous_snapshot_for_retry(self):
+        client = self._client_with_jar(("SIDCC", "old", ".google.com"))
+        baseline = client._google_cookie_baseline()
+        provider = MagicMock()
+        provider.take_exported_cookies.return_value = [
+            {"name": "SIDCC", "value": "new", "domain": ".google.com", "path": "/"}
+        ]
+
+        with patch("gemini_webapi.client.save_cookies", side_effect=OSError("disk full")):
+            changed = await client._sync_sidecar_cookies(provider, baseline=baseline)
+
+        assert changed is True
+        assert client._google_cookie_values()["SIDCC"] == "new"
+        assert client._cookie_snapshot["SIDCC"] == "old"
+
+
 class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_init_clears_state_without_writing_the_cache(self):
         client = GeminiClient(cookies="__Secure-1PSID=psid")
@@ -1638,6 +1808,75 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
         await client.close()
         provider.close.assert_awaited_once()
 
+    async def test_init_syncs_sidecar_cookies_after_init_rpc(self):
+        client = GeminiClient(cookies="__Secure-1PSID=psid; SIDCC=old")
+        init_session = _init_session()
+        init_session.client.cookies.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+        init_session.client.cookies.set("SIDCC", "old", domain=".google.com", secure=True)
+        order = []
+        provider = MagicMock()
+        provider.available = True
+        provider.close = AsyncMock()
+        provider.start = AsyncMock(side_effect=lambda: order.append("botguard"))
+        provider.take_exported_cookies.return_value = [
+            {"name": "SIDCC", "value": "new", "domain": ".google.com", "path": "/"}
+        ]
+
+        async def fake_init_rpc():
+            order.append("rpc")
+
+        def ensure_botguard():
+            client._botguard = provider
+            return provider
+
+        with (
+            patch(
+                "gemini_webapi.client.get_access_token",
+                AsyncMock(return_value=init_session),
+            ),
+            patch.object(GeminiClient, "_init_rpc", side_effect=fake_init_rpc),
+            patch.object(GeminiClient, "_ensure_botguard", side_effect=ensure_botguard),
+            patch("gemini_webapi.client.save_cookies") as save,
+        ):
+            await client.init(auto_refresh=False)
+
+            assert order == ["rpc", "botguard"]
+            assert extract_cookie_value(client.cookies, "SIDCC") == "new"
+            assert save.call_args_list[0].kwargs["previous"].get("SIDCC") == "old"
+            await client.close()
+
+    async def test_init_persists_rpc_cookie_changes_without_sidecar_export(self):
+        client = GeminiClient(cookies="__Secure-1PSID=psid")
+        init_session = _init_session()
+        init_session.client.cookies.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+        provider = MagicMock()
+        provider.available = True
+        provider.close = AsyncMock()
+        provider.start = AsyncMock()
+        provider.take_exported_cookies.return_value = []
+
+        async def fake_init_rpc():
+            client.cookies.set("SIDCC", "rpc-new", domain=".google.com", secure=True)
+
+        def ensure_botguard():
+            client._botguard = provider
+            return provider
+
+        with (
+            patch(
+                "gemini_webapi.client.get_access_token",
+                AsyncMock(return_value=init_session),
+            ),
+            patch.object(GeminiClient, "_init_rpc", side_effect=fake_init_rpc),
+            patch.object(GeminiClient, "_ensure_botguard", side_effect=ensure_botguard),
+            patch("gemini_webapi.client.save_cookies") as save,
+        ):
+            await client.init(auto_refresh=False)
+
+            assert extract_cookie_value(client.cookies, "SIDCC") == "rpc-new"
+            assert save.call_args_list[0].kwargs["previous"].get("SIDCC") is None
+            await client.close()
+
     async def test_the_running_retry_does_not_re_enter_init(self):
         class FakeClient:
             _initializing = True
@@ -1664,6 +1903,161 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
 
 
 class TestBotGuardStartup(unittest.IsolatedAsyncioTestCase):
+    async def test_structured_cookies_and_exported_cookies_round_trip(self):
+        class FakeStdin:
+            def __init__(self):
+                self.lines = []
+
+            def write(self, data):
+                self.lines.extend(data.decode().splitlines())
+
+            async def drain(self):
+                return None
+
+        class FakeStdout:
+            def __init__(self, lines):
+                self.lines = list(lines)
+
+            async def readline(self):
+                return self.lines.pop(0) if self.lines else b""
+
+        class FakeStderr:
+            async def readline(self):
+                return b""
+
+        class FakeProcess:
+            returncode = None
+
+            def __init__(self):
+                self.stdin = FakeStdin()
+                self.stdout = FakeStdout(
+                    [
+                        b'{"ready": true, "cookies": [{"name": "SIDCC", "value": "ready", "domain": ".google.com", "path": "/"}]}\n',
+                        b'{"id": 1, "response": "!token", "salt": "salt", "cookies": [{"name": "NID", "value": "snapshot", "domain": ".google.com", "path": "/"}]}\n',
+                    ]
+                )
+                self.stderr = FakeStderr()
+
+            async def wait(self):
+                self.returncode = 0
+                return 0
+
+        process = FakeProcess()
+
+        async def fake_exec(*args, **kwargs):
+            return process
+
+        initial_entries = [
+            {
+                "name": "__Secure-1PSID",
+                "value": "psid",
+                "domain": ".google.com",
+                "path": "/",
+            }
+        ]
+        updated_entries = [
+            {
+                "name": "__Secure-1PSID",
+                "value": "psid",
+                "domain": ".google.com",
+                "path": "/",
+            },
+            {"name": "SIDCC", "value": "ready", "domain": ".google.com", "path": "/"},
+        ]
+        provider = BotGuardProvider(
+            "__Secure-1PSID=psid",
+            cookie_entries=initial_entries,
+            node="fake-node",
+        )
+        try:
+            with patch("asyncio.create_subprocess_exec", fake_exec):
+                await provider.start()
+                assert provider.take_exported_cookies() == [
+                    {
+                        "name": "SIDCC",
+                        "value": "ready",
+                        "domain": ".google.com",
+                        "path": "/",
+                    }
+                ]
+                response, salt = await provider.snapshot(
+                    query_text="hello",
+                    cookie_header="__Secure-1PSID=psid; SIDCC=ready",
+                    cookie_entries=updated_entries,
+                )
+                snapshot_cookies = provider.take_exported_cookies()
+        finally:
+            await provider.close()
+
+        assert response == "!token"
+        assert salt == "salt"
+        assert snapshot_cookies == [
+            {"name": "NID", "value": "snapshot", "domain": ".google.com", "path": "/"}
+        ]
+        init_data = json.loads(process.stdin.lines[0])
+        assert init_data["cookieEntries"] == initial_entries
+        snapshot_data = json.loads(process.stdin.lines[1])
+        assert snapshot_data["cookie"] == "__Secure-1PSID=psid; SIDCC=ready"
+        assert snapshot_data["cookieEntries"] == updated_entries
+
+    async def test_failed_snapshot_still_records_exported_cookies(self):
+        class FakeStdin:
+            def write(self, data):
+                return None
+
+            async def drain(self):
+                return None
+
+        class FakeStdout:
+            def __init__(self, lines):
+                self.lines = list(lines)
+
+            async def readline(self):
+                return self.lines.pop(0) if self.lines else b""
+
+        class FakeStderr:
+            async def readline(self):
+                return b""
+
+        class FakeProcess:
+            returncode = None
+
+            def __init__(self):
+                self.stdin = FakeStdin()
+                self.stdout = FakeStdout(
+                    [
+                        b'{"ready": true}\n',
+                        b'{"id": 1, "error": "boom", "cookies": [{"name": "NID", "value": "new", "domain": ".google.com", "path": "/"}]}\n',
+                    ]
+                )
+                self.stderr = FakeStderr()
+
+            async def wait(self):
+                self.returncode = 0
+                return 0
+
+        process = FakeProcess()
+
+        async def fake_exec(*args, **kwargs):
+            return process
+
+        provider = BotGuardProvider("__Secure-1PSID=psid", node="fake-node")
+        try:
+            with patch("asyncio.create_subprocess_exec", fake_exec):
+                await provider.start()
+                raised: RuntimeError | None = None
+                try:
+                    await provider.snapshot(query_text="hello")
+                except RuntimeError as exc:
+                    raised = exc
+                assert raised is not None
+                assert "boom" in str(raised)
+                exported = provider.take_exported_cookies()
+        finally:
+            await provider.close()
+
+        assert exported == [{"name": "NID", "value": "new", "domain": ".google.com", "path": "/"}]
+
     async def test_initial_cookie_is_sent_over_stdin_not_env(self):
         class FakeStdin:
             def __init__(self):

@@ -6,10 +6,15 @@
  * sidecar process owns one browser context and one user's cookies.
  *
  * Communication is JSON-lines over stdin/stdout:
- *   -> {"method": "init", "cookie": "...", "proxy": "...", "url": "...",
- *       "locale": "...", "timezone": "...", "userAgent": "..."}
+ *   -> {"method": "init", "cookie": "...", "cookieEntries": [...], "proxy": "...",
+ *       "url": "...", "locale": "...", "timezone": "...", "userAgent": "..."}
  *   -> {"id": 1, "method": "snapshot", "queryText": "...", ...}
- *   <- {"id": 1, "response": "!...", "salt": "..."}
+ *   <- {"ready": true, "cookies": [...]}
+ *   <- {"id": 1, "response": "!...", "salt": "...", "cookies": [...]}
+ *
+ * The Gemini page is only online during bootstrap. After the BotGuard VM is
+ * ready, its Google cookies are exported once to Python and the browser context
+ * network is frozen so background page activity cannot mutate the cookie jar.
  */
 const fs = require("fs");
 const crypto = require("crypto");
@@ -34,7 +39,9 @@ const HEADLESS_ENV = (
 ).toLowerCase();
 const WAA_CREATE_PATH = "/google.internal.waa.v1.Waa/Create";
 const CHALLENGE_TIMEOUT_MS = 30000;
+const ROTATE_COOKIES_RE = /^https:\/\/accounts\.google\.com\/RotateCookies/i;
 let activeBrowser = null;
+let networkFrozen = false;
 
 function parseProxy(raw) {
   if (!raw) return null;
@@ -85,8 +92,58 @@ function findChrome() {
   return null;
 }
 
-function cookieObjects(cookieHeader) {
-  return cookieHeader
+function isGoogleDomain(domain) {
+  const normalized = String(domain || "")
+    .replace(/^\./, "")
+    .toLowerCase();
+  return normalized === "google.com" || normalized.endsWith(".google.com");
+}
+
+function cookieObjectsFromEntries(cookieEntries) {
+  return cookieEntries
+    .map((entry) => {
+      if (!entry || typeof entry !== "object") return null;
+      const name = typeof entry.name === "string" ? entry.name : "";
+      const value = typeof entry.value === "string" ? entry.value : "";
+      if (!name || !value) return null;
+      const domain =
+        typeof entry.domain === "string" && entry.domain
+          ? entry.domain
+          : ".google.com";
+      const path =
+        typeof entry.path === "string" && entry.path ? entry.path : "/";
+      const secure = entry.secure !== false;
+      const cookie = {
+        name,
+        value,
+        secure,
+        httpOnly: entry.httpOnly !== false,
+        sameSite:
+          typeof entry.sameSite === "string" && entry.sameSite
+            ? entry.sameSite
+            : secure
+              ? "None"
+              : "Lax",
+      };
+      const expires = Number(entry.expires);
+      if (Number.isFinite(expires) && expires > 0) cookie.expires = expires;
+      if (name.startsWith("__Host-")) {
+        cookie.url = `https://${domain.replace(/^\./, "")}/`;
+      } else {
+        cookie.domain = domain;
+        cookie.path = path;
+      }
+      return cookie;
+    })
+    .filter(Boolean);
+}
+
+function cookieObjects(cookieHeader, cookieEntries) {
+  if (Array.isArray(cookieEntries) && cookieEntries.length) {
+    return cookieObjectsFromEntries(cookieEntries);
+  }
+  const header = typeof cookieHeader === "string" ? cookieHeader : "";
+  return header
     .split(";")
     .map((part) => part.trim())
     .filter(Boolean)
@@ -95,6 +152,16 @@ function cookieObjects(cookieHeader) {
       if (idx === -1) return null;
       const name = pair.slice(0, idx);
       const value = pair.slice(idx + 1);
+      if (name.startsWith("__Host-")) {
+        return {
+          name,
+          value,
+          url: "https://accounts.google.com/",
+          secure: true,
+          httpOnly: true,
+          sameSite: "None",
+        };
+      }
       let domain = ".google.com";
       if (name === "OSID" || name === "__Secure-OSID")
         domain = "gemini.google.com";
@@ -110,6 +177,36 @@ function cookieObjects(cookieHeader) {
       };
     })
     .filter(Boolean);
+}
+
+async function collectGoogleCookies(page) {
+  try {
+    const cookies = await page.context().cookies();
+    return cookies
+      .filter((cookie) => isGoogleDomain(cookie.domain))
+      .map((cookie) => ({
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        path: cookie.path,
+        expires: typeof cookie.expires === "number" ? cookie.expires : -1,
+        httpOnly: Boolean(cookie.httpOnly),
+        secure: Boolean(cookie.secure),
+        sameSite: cookie.sameSite || "None",
+      }));
+  } catch (error) {
+    process.stderr.write(`BotGuard cookie export failed: ${String(error)}\n`);
+    return [];
+  }
+}
+
+async function finalizePage(page) {
+  networkFrozen = true;
+  await page
+    .context()
+    .setOffline(true)
+    .catch(() => {});
+  return await collectGoogleCookies(page);
 }
 
 function parseChallenge(raw) {
@@ -181,7 +278,12 @@ async function fetchChallengeInPage(page, metadata) {
   return parseChallenge(JSON.parse(text.text));
 }
 
-async function createPage(browser, cookieHeader, sessionOptions = {}) {
+async function createPage(
+  browser,
+  cookieHeader,
+  cookieEntries,
+  sessionOptions = {},
+) {
   const contextOptions = {};
   if (sessionOptions.locale) contextOptions.locale = sessionOptions.locale;
   if (sessionOptions.timezone)
@@ -189,7 +291,13 @@ async function createPage(browser, cookieHeader, sessionOptions = {}) {
   if (sessionOptions.userAgent)
     contextOptions.userAgent = sessionOptions.userAgent;
   const context = await browser.newContext(contextOptions);
-  const cookies = cookieObjects(cookieHeader);
+  await context.route(/^https?:\/\//, (route) => {
+    if (networkFrozen || ROTATE_COOKIES_RE.test(route.request().url())) {
+      return route.abort();
+    }
+    return route.continue();
+  });
+  const cookies = cookieObjects(cookieHeader, cookieEntries);
   if (cookies.length) await context.addCookies(cookies);
 
   const page = await context.newPage();
@@ -401,7 +509,12 @@ async function launchBrowser(headless, proxyConfig) {
   throw lastError;
 }
 
-async function startSession(cookieHeader, proxyConfig, sessionOptions) {
+async function startSession(
+  cookieHeader,
+  cookieEntries,
+  proxyConfig,
+  sessionOptions,
+) {
   const requested =
     HEADLESS_ENV === "true" ? true : HEADLESS_ENV === "false" ? false : null;
   const modes =
@@ -412,10 +525,17 @@ async function startSession(cookieHeader, proxyConfig, sessionOptions) {
   for (const headless of modes) {
     let browser;
     try {
+      networkFrozen = false;
       browser = await launchBrowser(headless, proxyConfig);
-      const session = await createPage(browser, cookieHeader, sessionOptions);
+      const session = await createPage(
+        browser,
+        cookieHeader,
+        cookieEntries,
+        sessionOptions,
+      );
       await initBotGuard(session.page, session.challenge);
-      return { browser, page: session.page };
+      const cookies = await finalizePage(session.page);
+      return { browser, page: session.page, cookies };
     } catch (error) {
       lastError = error;
       if (browser) await browser.close().catch(() => {});
@@ -456,6 +576,9 @@ async function main() {
     throw new Error("BotGuard sidecar requires an init message first");
   }
   const initialCookie = typeof init.cookie === "string" ? init.cookie : "";
+  const initialCookieEntries = Array.isArray(init.cookieEntries)
+    ? init.cookieEntries
+    : null;
   const proxyConfig = parseProxy(
     typeof init.proxy === "string" ? init.proxy : "",
   );
@@ -469,16 +592,55 @@ async function main() {
     throw new Error("BotGuard sidecar init is missing the page URL");
   }
 
-  const { browser, page: initialPage } = await startSession(
+  const initialSession = await startSession(
     initialCookie,
+    initialCookieEntries,
     proxyConfig,
     sessionOptions,
   );
+  let { browser } = initialSession;
   activeBrowser = browser;
-  let page = initialPage;
+  let { page } = initialSession;
   let currentCookie = initialCookie;
+  let currentCookieEntries = initialCookieEntries;
 
-  process.stdout.write(JSON.stringify({ ready: true }) + "\n");
+  async function rebuildPage() {
+    if (page) {
+      await page
+        .context()
+        .close()
+        .catch(() => {});
+    }
+    networkFrozen = false;
+    try {
+      const session = await createPage(
+        browser,
+        currentCookie,
+        currentCookieEntries,
+        sessionOptions,
+      );
+      await initBotGuard(session.page, session.challenge);
+      const cookies = await finalizePage(session.page);
+      return { page: session.page, cookies };
+    } catch (error) {
+      await browser.close().catch(() => {});
+      networkFrozen = false;
+      const restarted = await startSession(
+        currentCookie,
+        currentCookieEntries,
+        proxyConfig,
+        sessionOptions,
+      );
+      browser = restarted.browser;
+      activeBrowser = browser;
+      return { page: restarted.page, cookies: restarted.cookies || [] };
+    }
+  }
+
+  process.stdout.write(
+    JSON.stringify({ ready: true, cookies: initialSession.cookies || [] }) +
+      "\n",
+  );
   while (true) {
     const next = await lines.next();
     if (next.done) break;
@@ -492,56 +654,35 @@ async function main() {
     }
     if (message.method === "close") break;
     if (message.method !== "snapshot") continue;
+    let pendingCookies = null;
     try {
-      if (
-        typeof message.cookie === "string" &&
-        message.cookie !== currentCookie
-      ) {
+      if (Array.isArray(message.cookieEntries)) {
+        currentCookieEntries = message.cookieEntries;
+      }
+      if (typeof message.cookie === "string") {
         currentCookie = message.cookie;
-        const cookies = cookieObjects(currentCookie);
-        try {
-          if (cookies.length) await page.context().addCookies(cookies);
-        } catch (error) {
-          // Cookie values changed the browser rejected in-place; rebuild
-          // the page/VM once with the refreshed header.
-          await page
-            .context()
-            .close()
-            .catch(() => {});
-          const session = await createPage(
-            browser,
-            currentCookie,
-            sessionOptions,
-          );
-          page = session.page;
-          await initBotGuard(page, session.challenge);
-        }
       }
       let result;
       try {
+        if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
+          throw new Error("BotGuard page is not available");
+        }
         result = await snapshot(page, message);
       } catch (error) {
-        // Recreate the page/VM once if the snapshot fails.
-        await page
-          .context()
-          .close()
-          .catch(() => {});
-        const session = await createPage(
-          browser,
-          currentCookie,
-          sessionOptions,
-        );
-        page = session.page;
-        await initBotGuard(page, session.challenge);
+        // Recreate the page/VM once if the snapshot fails, then repeat the
+        // bootstrap handshake and export the fresh cookies before freezing.
+        const rebuilt = await rebuildPage();
+        page = rebuilt.page;
+        pendingCookies = rebuilt.cookies;
         result = await snapshot(page, message);
       }
-      process.stdout.write(
-        JSON.stringify({ id: message.id, ...result }) + "\n",
-      );
+      const response = { id: message.id, ...result };
+      if (pendingCookies) response.cookies = pendingCookies;
+      process.stdout.write(JSON.stringify(response) + "\n");
     } catch (error) {
-      process.stdout.write(
-        JSON.stringify({ id: message.id, error: String(error) }) + "\n",
-      );
+      const response = { id: message.id, error: String(error) };
+      if (pendingCookies) response.cookies = pendingCookies;
+      process.stdout.write(JSON.stringify(response) + "\n");
     }
   }
   await browser.close().catch(() => {});

@@ -127,6 +127,30 @@ def _normalize_node_path(node_path: str | None) -> str | None:
     return str(path)
 
 
+def _cookie_entries_key(entries: list[dict[str, Any]] | None) -> tuple[Any, ...]:
+    """Build a stable comparison key for structured cookie entries."""
+    if not entries:
+        return ()
+    normalized: list[tuple[Any, ...]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        expires = entry.get("expires")
+        if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+            expires = None
+        normalized.append(
+            (
+                str(entry.get("name", "")),
+                str(entry.get("value", "")),
+                str(entry.get("domain", "")),
+                str(entry.get("path", "/")),
+                bool(entry.get("secure", True)),
+                float(expires) if expires is not None else None,
+            )
+        )
+    return tuple(sorted(normalized))
+
+
 class BotGuardProvider:
     """Manage a long-lived Node/Playwright BotGuard sidecar."""
 
@@ -134,6 +158,7 @@ class BotGuardProvider:
         self,
         cookie_header: str,
         *,
+        cookie_entries: list[dict[str, Any]] | None = None,
         node_path: str | None = None,
         node: str | None = None,
         chrome_path: str | None = None,
@@ -147,8 +172,11 @@ class BotGuardProvider:
         snapshot_timeout: float = 30.0,
     ) -> None:
         self.cookie_header = cookie_header
+        self.cookie_entries = list(cookie_entries) if cookie_entries is not None else None
         self.identity = identity
         self._sidecar_cookie_header = cookie_header
+        self._sidecar_cookie_entries = list(cookie_entries) if cookie_entries is not None else None
+        self._pending_cookies: list[dict[str, Any]] = []
         self.node_path = _normalize_node_path(node_path or os.getenv("GEMINI_BOTGUARD_NODE_PATH"))
         self.node = node or shutil.which("node")
         self.chrome_path = chrome_path or os.getenv("GEMINI_BOTGUARD_CHROME")
@@ -170,6 +198,17 @@ class BotGuardProvider:
     @property
     def available(self) -> bool:
         return bool(self.node and _SIDECAR.is_file())
+
+    def _record_exported_cookies(self, payload: dict[str, Any]) -> None:
+        cookies = payload.get("cookies")
+        if isinstance(cookies, list):
+            self._pending_cookies.extend(entry for entry in cookies if isinstance(entry, dict))
+
+    def take_exported_cookies(self) -> list[dict[str, Any]]:
+        """Return and clear cookies exported by the sidecar after bootstrap."""
+        cookies = self._pending_cookies
+        self._pending_cookies = []
+        return cookies
 
     async def start(self) -> None:
         """Start the sidecar and wait for its BotGuard VM to be ready."""
@@ -207,7 +246,7 @@ class BotGuardProvider:
             self._stderr_task = asyncio.create_task(self._drain_stderr())
             assert process.stdin
             assert process.stdout
-            init_message = {
+            init_message: dict[str, Any] = {
                 "method": "init",
                 "cookie": self.cookie_header,
                 "proxy": self.proxy or "",
@@ -216,6 +255,8 @@ class BotGuardProvider:
                 "timezone": self.timezone or "",
                 "userAgent": self.user_agent or "",
             }
+            if self.cookie_entries is not None:
+                init_message["cookieEntries"] = self.cookie_entries
             try:
                 process.stdin.write(msgspec.json.encode(init_message) + b"\n")
                 await process.stdin.drain()
@@ -232,11 +273,19 @@ class BotGuardProvider:
             except msgspec.DecodeError:
                 await self._close_process()
                 raise RuntimeError(f"Invalid BotGuard sidecar response: {line[:200]!r}") from None
+            if not isinstance(payload, dict):
+                await self._close_process()
+                raise RuntimeError("Invalid BotGuard sidecar response")
 
             if not payload.get("ready"):
                 await self._close_process()
                 raise RuntimeError(f"BotGuard sidecar failed to initialize: {payload.get('error')}")
 
+            self._sidecar_cookie_header = self.cookie_header
+            self._sidecar_cookie_entries = (
+                list(self.cookie_entries) if self.cookie_entries is not None else None
+            )
+            self._record_exported_cookies(payload)
             self._ready = True
             if self.verbose:
                 logger.debug("BotGuard sidecar ready.")
@@ -260,9 +309,16 @@ class BotGuardProvider:
         parent_request_id: str = "",
         parent_response_id: str = "",
         cookie_header: str | None = None,
+        cookie_entries: list[dict[str, Any]] | None = None,
     ) -> tuple[str, str]:
         """Return ``(botguard_response, botguard_salt)`` for one request."""
         async with self._lock:
+            if cookie_header is not None:
+                if cookie_header != self.cookie_header and cookie_entries is None:
+                    self.cookie_entries = None
+                self.cookie_header = cookie_header
+            if cookie_entries is not None:
+                self.cookie_entries = list(cookie_entries)
             await self.start()
             process = self._process
             assert process
@@ -278,13 +334,21 @@ class BotGuardProvider:
                 "parentRequestId": parent_request_id,
                 "parentResponseId": parent_response_id,
             }
-            if cookie_header is not None:
-                self.cookie_header = cookie_header
-                if cookie_header != self._sidecar_cookie_header:
-                    message["cookie"] = cookie_header
-                    self._sidecar_cookie_header = cookie_header
+            if cookie_header is not None and cookie_header != self._sidecar_cookie_header:
+                message["cookie"] = cookie_header
+            if cookie_entries is not None:
+                if _cookie_entries_key(cookie_entries) != _cookie_entries_key(
+                    self._sidecar_cookie_entries
+                ):
+                    message["cookieEntries"] = cookie_entries
+            elif "cookie" in message and self._sidecar_cookie_entries not in (None, []):
+                message["cookieEntries"] = []
             process.stdin.write(msgspec.json.encode(message) + b"\n")
             await process.stdin.drain()
+            if "cookie" in message:
+                self._sidecar_cookie_header = self.cookie_header
+            if "cookieEntries" in message:
+                self._sidecar_cookie_entries = list(self.cookie_entries or [])
             try:
                 line = await asyncio.wait_for(
                     process.stdout.readline(), timeout=self.snapshot_timeout
@@ -295,7 +359,15 @@ class BotGuardProvider:
             if not line:
                 await self.close()
                 raise RuntimeError("BotGuard sidecar exited during snapshot")
-            payload: dict[str, Any] = msgspec.json.decode(line)
+            try:
+                payload = msgspec.json.decode(line)
+            except msgspec.DecodeError:
+                await self.close()
+                raise RuntimeError(f"Invalid BotGuard sidecar response: {line[:200]!r}") from None
+            if not isinstance(payload, dict):
+                await self.close()
+                raise RuntimeError("Invalid BotGuard sidecar response")
+            self._record_exported_cookies(payload)
             if payload.get("error"):
                 raise RuntimeError(f"BotGuard snapshot failed: {payload['error']}")
             response = payload.get("response")
@@ -335,6 +407,7 @@ class BotGuardProvider:
 
     async def _close_process(self) -> None:
         self._ready = False
+        self._pending_cookies = []
         process = self._process
         self._process = None
         stderr_task = self._stderr_task

@@ -11,6 +11,7 @@ from asyncio import Task
 from collections.abc import AsyncGenerator, Iterator, Sequence
 from datetime import datetime
 from html import unescape
+from http.cookiejar import Cookie
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urljoin, urlsplit
@@ -217,7 +218,59 @@ def _parse_preference_bool(preferences: Any, field_number: int) -> bool:
 
 def _cookie_domain(name: str) -> str:
     """The domain a cookie from a Cookie header belongs to."""
+    if name.startswith("__Host-"):
+        return "accounts.google.com"
     return _GEMINI_COOKIE_DOMAINS.get(name, ".google.com")
+
+
+def _host_only_domain(domain: str | None) -> str:
+    raw = str(domain or "").strip()
+    if not raw or raw.lstrip(".").lower() == "google.com":
+        return "accounts.google.com"
+    return raw[1:] if raw.startswith(".") else raw
+
+
+def _make_host_cookie(
+    name: str,
+    value: str,
+    domain: str,
+    expires: float | int | None = None,
+) -> Cookie:
+    expires_ts = int(expires) if expires is not None else None
+    return Cookie(
+        version=0,
+        name=name,
+        value=value,
+        port=None,
+        port_specified=False,
+        domain=domain,
+        domain_specified=False,
+        domain_initial_dot=False,
+        path="/",
+        path_specified=True,
+        secure=True,
+        expires=expires_ts,
+        discard=expires_ts is None,
+        comment=None,
+        comment_url=None,
+        rest={"HttpOnly": ""},
+        rfc2109=False,
+    )
+
+
+def _set_jar_cookie(
+    jar: Cookies,
+    name: str,
+    value: str,
+    domain: str,
+    path: str = "/",
+    secure: bool = True,
+) -> None:
+    """Set a cookie while keeping ``__Host-`` cookies host-only."""
+    if name.startswith("__Host-"):
+        jar.jar.set_cookie(_make_host_cookie(name, value, _host_only_domain(domain)))
+        return
+    jar.set(name, value, domain=domain, path=path, secure=secure)
 
 
 def _cookie_jar(cookies: Cookies | dict[str, str] | str) -> Cookies:
@@ -233,7 +286,14 @@ def _cookie_jar(cookies: Cookies | dict[str, str] | str) -> Cookies:
     jar = Cookies()
     for name, separator, value in pairs:
         if separator and name:
-            jar.set(name, value, domain=_cookie_domain(name), path="/", secure=True)
+            _set_jar_cookie(
+                jar,
+                name,
+                value,
+                domain=_cookie_domain(name),
+                path="/",
+                secure=True,
+            )
     return jar
 
 
@@ -515,6 +575,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self.client = init_session.client
                 self._cookie_source = init_session.cookie_source
                 self._cookies.update(self.client.cookies)
+                self._cookie_snapshot = self._google_cookie_values()
                 if not self._base_psid:
                     self._base_psid = init_session.base_psid
                 if init_session.cache_key:
@@ -546,8 +607,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self._usage_query_signature = None
                 self._botguard_warmup_task = None
 
-                botguard_warmup = self._start_botguard_warmup()
-
                 self.timeout = timeout
                 self.auto_close = auto_close
                 self.close_delay = close_delay
@@ -557,9 +616,23 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self.auto_refresh = auto_refresh
 
                 await self._init_rpc()
+                previous_cookies = dict(self._cookie_snapshot)
+                sidecar_baseline = self._google_cookie_baseline()
+                botguard_warmup = self._start_botguard_warmup()
                 if botguard_warmup is not None:
                     await botguard_warmup
-                self._cookie_snapshot = self._google_cookie_values()
+                sidecar_changed = await self._sync_sidecar_cookies(
+                    self._botguard,
+                    previous=previous_cookies,
+                    baseline=sidecar_baseline,
+                )
+                current_cookies = self._google_cookie_values()
+                if not sidecar_changed:
+                    if current_cookies != previous_cookies:
+                        if await self._persist_cookie_cache(previous_cookies):
+                            self._cookie_snapshot = current_cookies
+                    else:
+                        self._cookie_snapshot = current_cookies
                 self._running = True
 
                 if self.refresh_task:
@@ -1403,15 +1476,223 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             domain = (cookie.domain or "").lstrip(".").lower()
             if domain != "google.com" and not domain.endswith(".google.com"):
                 continue
-            if cookie.is_expired() or cookie.value is None:
+            if cookie.is_expired() or not cookie.value:
                 continue
             values[cookie.name] = str(cookie.value)
         return values
+
+    def _google_cookie_entries(self) -> list[dict[str, Any]]:
+        """Serialize Google cookies with their domain attributes for the sidecar."""
+        entries: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for cookie in self.cookies.jar:
+            if not cookie.name or not cookie.value or cookie.is_expired():
+                continue
+            domain = str(cookie.domain or ".google.com")
+            normalized_domain = domain.lstrip(".").lower()
+            if normalized_domain != "google.com" and not normalized_domain.endswith(".google.com"):
+                continue
+            path = str(cookie.path or "/")
+            key = (str(cookie.name), domain, path)
+            if key in seen:
+                continue
+            seen.add(key)
+            entry: dict[str, Any] = {
+                "name": str(cookie.name),
+                "value": str(cookie.value),
+                "domain": domain,
+                "path": path,
+                "secure": bool(cookie.secure),
+            }
+            expires = cookie.expires
+            if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0:
+                entry["expires"] = float(expires)
+            entries.append(entry)
+        return entries
 
     def _cookie_header(self) -> str:
         """Serialize Google cookies from the jar as a Cookie request header."""
         values = self._google_cookie_values()
         return "; ".join(f"{name}={value}" for name, value in values.items())
+
+    def _google_cookie_baseline(self) -> dict[tuple[str, str, str], str]:
+        """Snapshot cookie values keyed by name, normalized domain, and path."""
+        baseline: dict[tuple[str, str, str], str] = {}
+        for cookie in self.cookies.jar:
+            if not cookie.name or not cookie.value or cookie.is_expired():
+                continue
+            domain = (cookie.domain or "").lstrip(".").lower()
+            if domain != "google.com" and not domain.endswith(".google.com"):
+                continue
+            baseline[(str(cookie.name), domain, str(cookie.path or "/"))] = str(cookie.value)
+        return baseline
+
+    @staticmethod
+    def _set_cookie_expiry(cookie: Any, expires: Any) -> bool:
+        valid = isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0
+        if valid:
+            expires_ts = int(expires)
+            if cookie.expires == expires_ts and not getattr(cookie, "discard", True):
+                return False
+            cookie.expires = expires_ts
+            cookie.discard = False
+            return True
+        if cookie.expires is not None or not getattr(cookie, "discard", True):
+            cookie.expires = None
+            cookie.discard = True
+            return True
+        return False
+
+    def _apply_sidecar_cookies(
+        self,
+        exported: list[dict[str, Any]],
+        baseline: dict[tuple[str, str, str], str] | None = None,
+    ) -> bool:
+        """Merge cookies exported by the sidecar into the canonical Python jar."""
+        if not exported or self.client is None:
+            return False
+        jar = self.client.cookies
+        existing: dict[tuple[str, str, str], Any] = {}
+        expired_keys: set[tuple[str, str, str]] = set()
+        for cookie in jar.jar:
+            if not cookie.name:
+                continue
+            domain = (cookie.domain or "").lstrip(".").lower()
+            if domain != "google.com" and not domain.endswith(".google.com"):
+                continue
+            path = str(cookie.path or "/")
+            key = (str(cookie.name), domain, path)
+            if cookie.is_expired():
+                expired_keys.add(key)
+            else:
+                existing[key] = cookie
+
+        changed = False
+        now = time.time()
+        for item in exported:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            value = item.get("value")
+            if not isinstance(name, str) or not name:
+                continue
+            if not isinstance(value, str) or not value:
+                continue
+            raw_domain = item.get("domain")
+            domain = raw_domain if isinstance(raw_domain, str) and raw_domain else ".google.com"
+            normalized_domain = domain.lstrip(".").lower()
+            if normalized_domain != "google.com" and not normalized_domain.endswith(".google.com"):
+                continue
+            expires = item.get("expires")
+            if (
+                isinstance(expires, (int, float))
+                and not isinstance(expires, bool)
+                and 0 < expires < now
+            ):
+                continue
+            raw_path = item.get("path")
+            path = raw_path if isinstance(raw_path, str) and raw_path else "/"
+            key = (str(name), normalized_domain, path)
+            current = existing.get(key)
+            if current is not None:
+                if baseline is not None and key in baseline and baseline[key] != current.value:
+                    continue
+                if current.value != str(value):
+                    current.value = str(value)
+                    changed = True
+                if self._set_cookie_expiry(current, expires):
+                    changed = True
+                secure = bool(item.get("secure", True))
+                if bool(current.secure) != secure:
+                    current.secure = secure
+                    changed = True
+                continue
+            if baseline is not None and key in baseline and key not in expired_keys:
+                continue
+            cookie = None
+            try:
+                if name.startswith("__Host-"):
+                    host = _host_only_domain(domain)
+                    valid_expires = (
+                        float(expires)
+                        if isinstance(expires, (int, float))
+                        and not isinstance(expires, bool)
+                        and expires > 0
+                        else None
+                    )
+                    cookie = _make_host_cookie(str(name), str(value), host, expires=valid_expires)
+                    jar.jar.set_cookie(cookie)
+                else:
+                    jar.set(
+                        str(name),
+                        str(value),
+                        domain=domain,
+                        path=path,
+                        secure=bool(item.get("secure", True)),
+                    )
+                    cookie = next(
+                        (
+                            c
+                            for c in jar.jar
+                            if c.name == str(name)
+                            and c.path == path
+                            and (c.domain or "").lstrip(".").lower() == normalized_domain
+                        ),
+                        None,
+                    )
+            except Exception:
+                continue
+            if cookie is None:
+                continue
+            if self._set_cookie_expiry(cookie, expires):
+                changed = True
+            existing[key] = cookie
+            changed = True
+        if changed:
+            self._cookies.update(jar)
+        return changed
+
+    async def _persist_cookie_cache(self, previous: dict[str, str]) -> bool:
+        if self.account_status == AccountStatus.UNAUTHENTICATED:
+            return False
+        current_psid = extract_cookie_value(self.cookies, COOKIE_1PSID)
+        if not self._base_psid and not self._cache_key and not current_psid:
+            return False
+        try:
+            await asyncio.to_thread(
+                save_cookies,
+                self.cookies,
+                base_psid=self._base_psid,
+                verbose=self.verbose,
+                cache_key=self._cache_key,
+                previous=previous,
+            )
+        except OSError as e:
+            logger.warning(f"Failed to save cookies to cache file: {e}")
+            return False
+        return True
+
+    async def _sync_sidecar_cookies(
+        self,
+        botguard: BotGuardProvider | None,
+        *,
+        previous: dict[str, str] | None = None,
+        baseline: dict[tuple[str, str, str], str] | None = None,
+    ) -> bool:
+        if botguard is None:
+            return False
+        take_exported = getattr(botguard, "take_exported_cookies", None)
+        if not callable(take_exported):
+            return False
+        exported = take_exported()
+        if not isinstance(exported, list) or not exported:
+            return False
+        previous_values = dict(self._cookie_snapshot) if previous is None else previous
+        if not self._apply_sidecar_cookies(exported, baseline=baseline):
+            return False
+        if await self._persist_cookie_cache(previous_values):
+            self._cookie_snapshot = self._google_cookie_values()
+        return True
 
     def _botguard_identity(self) -> tuple[tuple[str, str], ...]:
         values = self._google_cookie_values()
@@ -1422,6 +1703,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         if self._botguard is None:
             self._botguard = BotGuardProvider(
                 self._cookie_header(),
+                cookie_entries=self._google_cookie_entries(),
                 node_path=os.getenv("GEMINI_BOTGUARD_NODE_PATH"),
                 chrome_path=os.getenv("GEMINI_BOTGUARD_CHROME"),
                 proxy=self.proxy,
@@ -1513,22 +1795,32 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 temporary=temporary,
             )
             try:
-                cookie_header = self._cookie_header()
-                identity = self._botguard_identity()
-                if self._botguard is not None and self._botguard.identity != identity:
-                    # Only a change of the signed-in identity requires a fresh
-                    # browser context. Volatile cookies (for example
-                    # __Secure-1PSIDTS) are refreshed in place inside the
-                    # sidecar so it does not restart on every query.
-                    await self._close_botguard()
-                botguard = self._ensure_botguard()
-                bg_response, bg_salt = await botguard.snapshot(
-                    query_text=prompt,
-                    conversation_id=chat.cid if chat else "",
-                    parent_request_id=chat.rid if chat else "",
-                    parent_response_id=chat.rcid if chat else "",
-                    cookie_header=cookie_header,
-                )
+                async with self._lock:
+                    cookie_header = self._cookie_header()
+                    identity = self._botguard_identity()
+                    if self._botguard is not None and self._botguard.identity != identity:
+                        # Only a change of the signed-in identity requires a fresh
+                        # browser context. Volatile cookies stay in the Python jar
+                        # and are forwarded when the sidecar page is rebuilt.
+                        await self._close_botguard()
+                    botguard = self._ensure_botguard()
+                    baseline = self._google_cookie_baseline()
+                    previous = dict(self._cookie_snapshot)
+                    try:
+                        bg_response, bg_salt = await botguard.snapshot(
+                            query_text=prompt,
+                            conversation_id=chat.cid if chat else "",
+                            parent_request_id=chat.rid if chat else "",
+                            parent_response_id=chat.rcid if chat else "",
+                            cookie_header=cookie_header,
+                            cookie_entries=self._google_cookie_entries(),
+                        )
+                    finally:
+                        await self._sync_sidecar_cookies(
+                            botguard,
+                            previous=previous,
+                            baseline=baseline,
+                        )
                 prompt_payload = process_session.prompt_payload(prompt, attachments, skill_ids)
                 await process_session.send_context(
                     selected,
