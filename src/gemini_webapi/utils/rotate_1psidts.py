@@ -460,7 +460,13 @@ async def rotate_1psidts(
             if response.status_code == 401:
                 _remove_cache_file(path, verbose=verbose)
                 raise AuthError(f"Cookie rotation failed with status {response.status_code}")
-            response.raise_for_status()
+            # Parse ``identity.hfcr`` from the body regardless of HTTP status (including
+            # 429) and use it as the next delay. Only a non-200 response without a
+            # parseable interval, or a network failure, falls into the exponential
+            # backoff branch below.
+            rotation_interval = _parse_rotation_interval(getattr(response, "text", None))
+            if rotation_interval is None:
+                response.raise_for_status()
         except AuthError:
             raise
         except Exception:
@@ -474,7 +480,6 @@ async def rotate_1psidts(
                 )
             raise
 
-        rotation_interval = _parse_rotation_interval(getattr(response, "text", None))
         effective_interval = rotation_interval or current_interval
         _save_cookies_unlocked(
             client.cookies,
@@ -483,6 +488,16 @@ async def rotate_1psidts(
             rotation_interval=effective_interval,
             next_rotation_at=time.time() + effective_interval,
         )
+        if rotation_interval is None:
+            if verbose:
+                logger.debug(
+                    f"Rotation response did not contain identity.hfcr; next attempt in {effective_interval:g}s."
+                )
+        elif response.status_code != 200:
+            logger.warning(
+                f"Cookie rotation returned HTTP {response.status_code}; retrying in {effective_interval:g}s."
+            )
+
         if new_1psidts := extract_cookie_value(client.cookies, COOKIE_1PSIDTS):
             return new_1psidts, rotation_interval
 

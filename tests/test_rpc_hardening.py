@@ -1174,6 +1174,39 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             restarted.get.assert_awaited_once()
             restarted.post.assert_not_awaited()
 
+    async def test_rate_limited_rotation_uses_response_interval_without_backoff(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+        ):
+            jar = Cookies()
+            jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            jar.set("__Secure-1PSIDTS", "old-ts", domain=".google.com", secure=True)
+            response = MagicMock(spec=Response)
+            response.status_code = 429
+            response.http_version = 2
+            response.text = ')]}\'\n\n[["identity.hfcr",600],["di",12]]'
+            response.raise_for_status = MagicMock(side_effect=HTTPError("429 Too Many Requests"))
+            session = MagicMock(spec=AsyncSession)
+            session.cookies = jar
+            session.get = AsyncMock(return_value=_rotation_page())
+            session.post = AsyncMock(return_value=response)
+            started_at = time.time()
+
+            cookie, interval = await rotate_1psidts(session, base_psid="psid")
+
+            assert cookie == "old-ts"
+            assert interval == 600.0
+            response.raise_for_status.assert_not_called()
+            cache_file = get_cookies_cache_path(base_psid="psid")
+            assert cache_file is not None
+            saved = json.loads(cache_file.read_text(encoding="utf-8"))
+            assert saved["rotation_interval"] == 600.0
+            assert started_at + 590 <= saved["next_rotation_at"] <= time.time() + 600
+
     async def test_rotation_returns_server_interval(self):
         async def check_interval(body: str, expected: float | None) -> None:
             with (
