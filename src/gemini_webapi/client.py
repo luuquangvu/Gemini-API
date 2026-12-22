@@ -1780,6 +1780,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         starting_rcid = chat.rcid if isinstance(chat, ChatSession) else ""
         produced = False
         saw_done = False
+        logged_model: tuple[str, str] | None = None
         turn_index = chat._turn_index if isinstance(chat, ChatSession) else 0
         conversation_token = chat._process_token if isinstance(chat, ChatSession) else ""
         attachments = self._process_attachments(req_file_data)
@@ -1863,10 +1864,15 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         if event.conversation_token:
                             chat._process_token = event.conversation_token
 
-                    if event.model_id and selected.model_id and event.model_id != selected.model_id:
-                        logger.debug(
-                            f"processSession returned model {event.model_id!r} "
-                            f"for requested {selected.model_id!r}."
+                    event_model = (event.model_id, event.model_name)
+                    if (event.model_id or event.model_name) and event_model != logged_model:
+                        logged_model = event_model
+                        model_id = event.model_id or "unknown"
+                        model_name = event.model_name or "unknown"
+                        logger.info(
+                            f"processSession answered by model id={model_id!r} "
+                            f"name={model_name!r} (requested id={selected.model_id!r}, "
+                            f"name={selected.model_name!r})."
                         )
 
                     candidate_data = event.candidate
