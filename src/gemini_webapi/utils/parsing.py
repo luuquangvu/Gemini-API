@@ -18,10 +18,8 @@ def get_clean_text(s: str) -> str:
         return ""
 
     s = s.removesuffix("\n```")
-    if "\\" not in s:
-        return s
 
-    return _FLICKER_ESC_RE.sub("", s)
+    return s if "\\" not in s else _FLICKER_ESC_RE.sub("", s)
 
 
 def get_delta_by_fp_len(new_raw: str, last_sent_clean: str, is_final: bool) -> tuple[str, str]:

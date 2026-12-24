@@ -48,6 +48,7 @@ from .rotate_1psidts import (
     extract_cookie_value,
     get_cookies_cache_path,
 )
+from .urls import with_authuser
 
 
 class InitPayload(NamedTuple):
@@ -358,7 +359,10 @@ def _fill_missing(jar: Cookies, extra: Cookies) -> Cookies:
 
 
 async def _send_request(
-    client: AsyncSession, cookies: dict | Cookies, verbose: bool = False
+    client: AsyncSession,
+    cookies: dict | Cookies,
+    verbose: bool = False,
+    authuser: int = 0,
 ) -> Response:
     """Send http request with provided cookies using a shared session."""
     client.cookies.clear()
@@ -368,10 +372,11 @@ async def _send_request(
         for k, v in cookies.items():
             client.cookies.set(k, v, domain=_COOKIE_DOMAIN, secure=True)
 
-    response = await client.get(Endpoint.INIT, headers=Headers.GEMINI.value)
+    init_url = with_authuser(str(Endpoint.INIT), authuser)
+    response = await client.get(init_url, headers=Headers.GEMINI.value)
     if verbose:
         logger.debug(
-            f"HTTP Request: GET {Endpoint.INIT} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+            f"HTTP Request: GET {init_url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
         )
     response.raise_for_status()
     return response
@@ -446,6 +451,7 @@ async def get_access_token(
     impersonate: BrowserTypeLiteral = BROWSER_TYPE,
     verify: bool = True,
     timeout: float | None = None,
+    authuser: int = 0,
 ) -> InitSession:
     """Send a get request to gemini.google.com for each group of available cookies and return
     the value of "SNlM0e" as access token on the first successful request.
@@ -474,6 +480,8 @@ async def get_access_token(
         Whether to verify SSL certificates.
     timeout: `float`, optional
         Request timeout for init and preflight requests in seconds.
+    authuser: `int`, optional
+        Signed-in Google account slot (the ``/u/N`` index); defaults to the default account.
 
     Returns
     -------
@@ -582,7 +590,9 @@ async def get_access_token(
                 attempts += 1
 
                 async def _send(target_jar: Cookies = jar) -> Response:
-                    return await _send_request(client, target_jar, verbose=verbose)
+                    return await _send_request(
+                        client, target_jar, verbose=verbose, authuser=authuser
+                    )
 
                 def _on_retry(
                     e: Exception,

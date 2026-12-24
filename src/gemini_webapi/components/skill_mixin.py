@@ -21,6 +21,7 @@ from gemini_webapi.constants import GRPC, Endpoint, Headers
 from gemini_webapi.exceptions import APIError, AuthError
 from gemini_webapi.types import RPCData, Skill, SkillJar
 from gemini_webapi.utils import extract_json_from_response, get_nested_value
+from gemini_webapi.utils.urls import with_authuser_query
 
 if TYPE_CHECKING:
     from curl_cffi.requests import AsyncSession, Response
@@ -33,13 +34,15 @@ _SKILL_UPLOAD_ALT_HOSTS = (
 )
 
 
-def _skill_upload_url(upload_base_url: str | None) -> str:
+def _skill_upload_url(upload_base_url: str | None, authuser: int = 0) -> str:
     """Resolve the skill upload URL the way the web client does."""
     base = upload_base_url or ""
     for host in _SKILL_UPLOAD_ALT_HOSTS:
         if base.startswith(f"https://{host}/"):
-            return f"https://{host}/upload?upload_schema=agent_skills"
-    return f"{Endpoint.SKILL_UPLOAD}?upload_schema=agent_skills"
+            return with_authuser_query(
+                f"https://{host}/upload?upload_schema=agent_skills", authuser
+            )
+    return with_authuser_query(f"{Endpoint.SKILL_UPLOAD}?upload_schema=agent_skills", authuser)
 
 
 def _validated_skill_upload_url(upload_url: str) -> str:
@@ -154,6 +157,7 @@ class SkillMixin:
     if TYPE_CHECKING:
         language: str
         push_id: str
+        authuser: int
         client_pctx: str | None
         skill_push_id: str | None
         upload_base_url: str | None
@@ -238,6 +242,7 @@ class SkillMixin:
     def _skill_upload_headers(self) -> dict[str, str]:
         headers = {
             **Headers.REFERER.value,
+            "X-Goog-AuthUser": str(self.authuser),
             "X-Tenant-Id": "agent_skills",
             "Push-ID": self.skill_push_id or self.push_id,
         }
@@ -248,7 +253,7 @@ class SkillMixin:
     async def _upload_skill_archive(self, filename: str, archive: bytes) -> str:
         """Upload a skill archive and return its contribution path."""
         start = await self._live_client.post(
-            _skill_upload_url(self.upload_base_url),
+            _skill_upload_url(self.upload_base_url, self.authuser),
             headers={
                 **self._skill_upload_headers(),
                 "X-Goog-Upload-Protocol": "resumable",

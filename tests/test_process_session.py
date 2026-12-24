@@ -840,6 +840,55 @@ class TestLiveUsageInfo(unittest.IsolatedAsyncioTestCase):
         assert raised.status_code == 403
         assert client.account_status == AccountStatus.AVAILABLE
 
+    async def test_fetch_usage_info_accepts_xssi_prefixed_response(self):
+        client = GeminiClient()
+        client._usage_query_signature = _USAGE_TEST_SIGNATURE
+
+        for prefix in (")]}'\n", ")]}'\n\n"):
+
+            async def fake_get(url: str, prefix: str = prefix, **kwargs: Any) -> MagicMock:
+                if url == Endpoint.GRAPHQL_USAGE:
+                    return _usage_response(200, prefix + _usage_payload())
+                raise AssertionError(f"unexpected URL: {url}")
+
+            session = MagicMock(spec=AsyncSession)
+            session.get = AsyncMock(side_effect=fake_get)
+            client.client = session
+
+            usage = await client.fetch_usage_info()
+
+            assert usage["subscription_tier"] == "TIER1"
+            assert len(usage["pools"]) == 2
+
+    async def test_fetch_usage_info_scopes_requests_to_authuser(self):
+        client = GeminiClient(authuser=2)
+        page_url = "https://gemini.google.com/u/2/usage"
+        graphql_url = (
+            "https://gemini.google.com/u/2/_/BardChatUi/graphql/schemas/"
+            "GEMINI_WEB_GRAPHQL/executeQuery"
+        )
+
+        async def fake_get(url: str, **kwargs: Any) -> MagicMock:
+            if url == page_url:
+                return _usage_response(200, _USAGE_TEST_PAGE_HTML)
+            if url == _USAGE_TEST_JS_URL:
+                return _usage_response(200, _USAGE_TEST_BUNDLE)
+            if url == graphql_url:
+                return _usage_response(200, _usage_payload())
+            raise AssertionError(f"unexpected URL: {url}")
+
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(side_effect=fake_get)
+        client.client = session
+
+        usage = await client.fetch_usage_info()
+
+        assert usage["subscription_tier"] == "TIER1"
+        graphql_call = next(
+            call for call in session.get.await_args_list if call.args[0] == graphql_url
+        )
+        assert graphql_call.kwargs["headers"]["X-Goog-AuthUser"] == "2"
+
     async def test_fetch_usage_info_ignores_untrusted_asset_urls(self):
         client = GeminiClient()
 

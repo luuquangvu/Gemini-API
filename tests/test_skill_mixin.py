@@ -41,6 +41,16 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
             == "https://contribution-rt.usercontent.google.com/upload?upload_schema=agent_skills"
         )
         assert _skill_upload_url("https://contribution-other.usercontent.google.com/") == fallback
+        assert (
+            _skill_upload_url(None, authuser=2)
+            == "https://contribution.usercontent.google.com/upload"
+            "?upload_schema=agent_skills&authuser=2"
+        )
+        assert (
+            _skill_upload_url("https://contribution-qw.usercontent.google.com/", authuser=2)
+            == "https://contribution-qw.usercontent.google.com/upload"
+            "?upload_schema=agent_skills&authuser=2"
+        )
 
     async def test_fetch_skills_parses_list_and_uses_live_rpc(self):
         body = [[["skill_1", "My Skill", "Description", "Instructions", True]]]
@@ -219,3 +229,26 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
         assert raised_api is not None
         assert raised_api.status_code == 403
         assert client.account_status == AccountStatus.AVAILABLE
+
+    async def test_upload_skill_archive_scopes_authuser(self):
+        start_response = MagicMock(spec=Response)
+        start_response.status_code = 200
+        start_response.headers = {
+            "x-goog-upload-url": "https://contribution.usercontent.google.com/upload/next"
+        }
+        finalize_response = MagicMock(spec=Response)
+        finalize_response.status_code = 200
+        finalize_response.text = "/contrib_service/uploads/agent_skills/path"
+        client = GeminiClient(authuser=2)
+        session = MagicMock()
+        session.post = AsyncMock(side_effect=[start_response, finalize_response])
+        client.client = session
+
+        await client._upload_skill_archive("my-skill.zip", b"PK")
+
+        first_call = session.post.await_args_list[0]
+        assert first_call.args[0] == (
+            "https://contribution.usercontent.google.com/upload"
+            "?upload_schema=agent_skills&authuser=2"
+        )
+        assert first_call.kwargs["headers"]["X-Goog-AuthUser"] == "2"

@@ -11,6 +11,7 @@ from gemini_webapi.constants import Endpoint, Headers, format_http_version
 from gemini_webapi.exceptions import AuthError
 
 from .logger import logger
+from .urls import with_authuser_query
 
 
 def _generate_random_name(extension: str = ".txt") -> str:
@@ -72,6 +73,7 @@ async def upload_file(
     verbose: bool = False,
     client_pctx: str | None = None,
     upload_base_url: str | None = None,
+    authuser: int = 0,
 ) -> str:
     """Upload a file to Google's server and return its identifier.
 
@@ -91,6 +93,8 @@ async def upload_file(
         Value for the X-Client-Pctx header.
     upload_base_url: `str`, optional
         Upload base URL from the init page, defaulting to the web client fallback.
+    authuser: `int`, optional
+        Signed-in Google account slot (the ``/u/N`` index); defaults to the default account.
 
     Returns
     -------
@@ -136,11 +140,12 @@ async def upload_file(
     )
 
     try:
-        upload_url = upload_base_url or Endpoint.UPLOAD
+        upload_url = with_authuser_query(upload_base_url or Endpoint.UPLOAD, authuser)
         request_headers = {
             **Headers.REFERER.value,
             **Headers.UPLOAD.value,
             "Push-ID": push_id,
+            "X-Goog-AuthUser": str(authuser),
         }
         if client_pctx:
             request_headers["X-Client-Pctx"] = client_pctx

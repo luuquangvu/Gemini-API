@@ -28,6 +28,7 @@ from curl_cffi.requests import Session
 from gemini_webapi.constants import Endpoint
 
 from .logger import logger
+from .urls import with_authuser
 
 _SIDECAR = Path(__file__).with_name("botguard_sidecar.js")
 _LOCAL_UA_TIMEOUT = 2.0
@@ -170,6 +171,7 @@ class BotGuardProvider:
         verbose: bool = False,
         ready_timeout: float = 90.0,
         snapshot_timeout: float = 30.0,
+        authuser: int = 0,
     ) -> None:
         self.cookie_header = cookie_header
         self.cookie_entries = list(cookie_entries) if cookie_entries is not None else None
@@ -184,7 +186,8 @@ class BotGuardProvider:
         self.locale = locale
         self.timezone = timezone
         self.user_agent = user_agent
-        self.page_url = str(Endpoint.INIT)
+        self.authuser = authuser
+        self.page_url = with_authuser(str(Endpoint.INIT), authuser)
         self.verbose = verbose
         self.ready_timeout = ready_timeout
         self.snapshot_timeout = snapshot_timeout

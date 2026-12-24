@@ -7,6 +7,7 @@ import random
 import re
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -387,7 +388,37 @@ async def rotate_1psidts(
         return None, None
 
     lock = _CacheFileLock(path)
-    await asyncio.to_thread(lock.acquire)
+    acquire_state = threading.Lock()
+    acquired = False
+    cancelled = False
+
+    def acquire_cache_lock() -> None:
+        nonlocal acquired
+        lock.acquire()
+        with acquire_state:
+            if cancelled:
+                release_now = True
+            else:
+                acquired = True
+                release_now = False
+        if release_now:
+            lock.release()
+
+    acquire_task = asyncio.ensure_future(asyncio.to_thread(acquire_cache_lock))
+    try:
+        await asyncio.shield(acquire_task)
+    except asyncio.CancelledError:
+        # A worker thread cannot be interrupted, so it may still finish acquiring
+        # the file lock after this coroutine is cancelled. Coordinate through the
+        # worker state so whichever side finishes second releases the lock.
+        with acquire_state:
+            cancelled = True
+            release_now = acquired
+            acquired = False
+        if release_now:
+            lock.release()
+        raise
+
     try:
         settings = rotation_settings or RotationSettings()
         had_context = client in _ROTATION_CONTEXTS

@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -35,6 +36,7 @@ from gemini_webapi.utils.get_access_token import (
     _is_gemini_response,
     _jar_from_browser_cookies,
     _load_cached_jar,
+    _send_request,
     get_access_token,
 )
 from gemini_webapi.utils.rotate_1psidts import (
@@ -648,13 +650,36 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         await client._batch_execute([RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[1]")])
 
         assert session.post.await_args is not None
+        assert session.post.await_args.args[0] == Endpoint.BATCH_EXEC
+        assert session.post.await_args.kwargs["params"]["source-path"] == "/app"
         headers = session.post.await_args.kwargs["headers"]
+        assert headers["X-Goog-AuthUser"] == "0"
         assert headers["x-goog-ext-73010989-jspb"] == "[]"
         header = json.loads(headers["x-goog-ext-525001261-jspb"])
         assert header[14] is None
         assert header[15] is None
         assert header[24] is None
         assert header[28] == [1]
+
+    async def test_batch_execute_scopes_request_to_authuser(self):
+        client = GeminiClient(authuser=2)
+        client._running = True
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=_response())
+        client.client = session
+
+        await client._batch_execute(
+            [RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[1]")],
+            source_path="/usage",
+        )
+
+        assert session.post.await_args is not None
+        assert (
+            session.post.await_args.args[0]
+            == "https://gemini.google.com/u/2/_/BardChatUi/data/batchexecute"
+        )
+        assert session.post.await_args.kwargs["params"]["source-path"] == "/u/2/usage"
+        assert session.post.await_args.kwargs["headers"]["X-Goog-AuthUser"] == "2"
 
     async def test_batch_execute_forbidden_status_is_not_auth_error(self):
         client = GeminiClient()
@@ -717,7 +742,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
 
     async def test_upload_auth_error_passes_client_pctx_to_upload_file(self):
         for stream in (False, True):
-            client = GeminiClient()
+            client = GeminiClient(authuser=2)
             client.client = MagicMock(spec=AsyncSession)
             client.client_pctx = "CgcSBWjK7pYx"
             client.upload_base_url = "https://push.clients6.google.com/upload/"
@@ -740,6 +765,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
                 upload.await_args.kwargs["upload_base_url"]
                 == "https://push.clients6.google.com/upload/"
             )
+            assert upload.await_args.kwargs["authuser"] == 2
 
     async def test_upload_auth_error_marks_generate_content_stream_unauthenticated(self):
         client = GeminiClient()
@@ -1379,6 +1405,149 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
                 raised = exc
             assert raised is not None
 
+    async def test_cancelled_rotation_releases_lock_acquired_by_worker(self):
+        started = threading.Event()
+        allow = threading.Event()
+        released = threading.Event()
+
+        class BlockingLock:
+            def __init__(self, target: Path) -> None:
+                self._target = target
+
+            def acquire(self) -> None:
+                started.set()
+                assert allow.wait(5)
+
+            def release(self) -> None:
+                released.set()
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+            patch("gemini_webapi.utils.rotate_1psidts._CacheFileLock", BlockingLock),
+        ):
+            jar = Cookies()
+            jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            jar.set("__Secure-1PSIDTS", "old-ts", domain=".google.com", secure=True)
+            session = MagicMock(spec=AsyncSession)
+            session.cookies = jar
+            task = asyncio.create_task(rotate_1psidts(session, base_psid="psid"))
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                task.cancel()
+                raised: asyncio.CancelledError | None = None
+                try:
+                    await task
+                except asyncio.CancelledError as exc:
+                    raised = exc
+                assert raised is not None
+                allow.set()
+                assert await asyncio.to_thread(released.wait, 5)
+            finally:
+                allow.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.wait([task], timeout=5)
+
+    async def test_cancelled_acquire_task_releases_lock_once_worker_finishes(self):
+        started = threading.Event()
+        allow = threading.Event()
+        released = threading.Event()
+
+        class BlockingLock:
+            def __init__(self, target: Path) -> None:
+                self._target = target
+
+            def acquire(self) -> None:
+                started.set()
+                assert allow.wait(5)
+
+            def release(self) -> None:
+                released.set()
+
+        captured: list[asyncio.Future[None]] = []
+        original_ensure_future = asyncio.ensure_future
+
+        def capture_ensure_future(awaitable: Any) -> asyncio.Future[Any]:
+            task = original_ensure_future(awaitable)
+            captured.append(task)
+            return task
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+            patch("gemini_webapi.utils.rotate_1psidts._CacheFileLock", BlockingLock),
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.asyncio.ensure_future",
+                side_effect=capture_ensure_future,
+            ),
+        ):
+            jar = Cookies()
+            jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            jar.set("__Secure-1PSIDTS", "old-ts", domain=".google.com", secure=True)
+            session = MagicMock(spec=AsyncSession)
+            session.cookies = jar
+            task = asyncio.create_task(rotate_1psidts(session, base_psid="psid"))
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                assert len(captured) == 1
+                captured[0].cancel()
+                task.cancel()
+                raised: asyncio.CancelledError | None = None
+                try:
+                    await task
+                except asyncio.CancelledError as exc:
+                    raised = exc
+                assert raised is not None
+                allow.set()
+                assert await asyncio.to_thread(released.wait, 5)
+            finally:
+                allow.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.wait([task], timeout=5)
+
+    async def test_failed_lock_acquire_does_not_release_lock(self):
+        releases = 0
+
+        class FailingLock:
+            def __init__(self, target: Path) -> None:
+                self._target = target
+
+            def acquire(self) -> None:
+                raise OSError("cannot lock")
+
+            def release(self) -> None:
+                nonlocal releases
+                releases += 1
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "gemini_webapi.utils.rotate_1psidts.get_cookie_cache_dir",
+                return_value=Path(directory),
+            ),
+            patch("gemini_webapi.utils.rotate_1psidts._CacheFileLock", FailingLock),
+        ):
+            jar = Cookies()
+            jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            session = MagicMock(spec=AsyncSession)
+            session.cookies = jar
+            raised: OSError | None = None
+            try:
+                await rotate_1psidts(session, base_psid="psid")
+            except OSError as exc:
+                raised = exc
+
+        assert raised is not None
+        assert releases == 0
+
 
 class TestUploadAuth(unittest.IsolatedAsyncioTestCase):
     async def test_auth_status_from_upload_raises_auth_error(self):
@@ -1414,6 +1583,7 @@ class TestUploadAuth(unittest.IsolatedAsyncioTestCase):
         assert headers["X-Client-Pctx"] == "CgcSBWjK7pYx"
         assert headers["Push-ID"] == "feeds/test"
         assert headers["X-Tenant-Id"] == "bard-storage"
+        assert headers["X-Goog-AuthUser"] == "0"
         assert session.post.await_args.kwargs["url"] == Endpoint.UPLOAD
 
     async def test_upload_uses_init_upload_url(self):
@@ -1434,6 +1604,48 @@ class TestUploadAuth(unittest.IsolatedAsyncioTestCase):
         assert (
             session.post.await_args.kwargs["url"]
             == "https://push.clients6.google.com/custom/upload/"
+        )
+
+    async def test_upload_scopes_url_to_authuser(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 200
+        response.text = "/contrib_service/test"
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=response)
+
+        await upload_file(
+            b"hello",
+            client=session,
+            push_id="feeds/test",
+            authuser=2,
+        )
+
+        assert session.post.await_args is not None
+        assert (
+            session.post.await_args.kwargs["url"]
+            == "https://push.clients6.google.com/upload/?authuser=2"
+        )
+        assert session.post.await_args.kwargs["headers"]["X-Goog-AuthUser"] == "2"
+
+    async def test_upload_authuser_preserves_existing_query(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 200
+        response.text = "/contrib_service/test"
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=response)
+
+        await upload_file(
+            b"hello",
+            client=session,
+            push_id="feeds/test",
+            upload_base_url="https://push.clients6.google.com/upload/?upload_id=abc",
+            authuser=2,
+        )
+
+        assert session.post.await_args is not None
+        assert (
+            session.post.await_args.kwargs["url"]
+            == "https://push.clients6.google.com/upload/?upload_id=abc&authuser=2"
         )
 
     async def test_forbidden_status_from_upload_is_not_auth_error(self):
@@ -1714,6 +1926,31 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
         assert client._initializing is False
         save.assert_not_called()
 
+    async def test_close_awaits_cancelled_refresh_before_saving_cookies(self):
+        client = GeminiClient(cookies="__Secure-1PSID=psid")
+        client._running = True
+        order: list[str] = []
+        started = asyncio.Event()
+
+        async def refresh() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)
+                order.append("refresh-finished")
+                raise
+
+        def fake_save(*args: Any, **kwargs: Any) -> None:
+            order.append("save")
+
+        client.refresh_task = asyncio.create_task(refresh())
+        await started.wait()
+        with patch("gemini_webapi.client.save_cookies", side_effect=fake_save):
+            await asyncio.wait_for(client.close(), timeout=2)
+
+        assert order == ["refresh-finished", "save"]
+
     async def test_auth_error_from_access_token_marks_unauthenticated(self):
         client = GeminiClient(cookies="__Secure-1PSID=psid")
         with patch(
@@ -1782,6 +2019,36 @@ class TestInitLifecycle(unittest.IsolatedAsyncioTestCase):
 
         assert fetch.call_args.kwargs["timeout"] == 12.5
         await client.close()
+
+    async def test_init_forwards_authuser_to_access_token_fetch(self):
+        client = GeminiClient(cookies="__Secure-1PSID=psid")
+        with (
+            patch(
+                "gemini_webapi.client.get_access_token",
+                AsyncMock(return_value=_init_session()),
+            ) as fetch,
+            patch.object(GeminiClient, "_init_rpc", AsyncMock()),
+            patch.object(GeminiClient, "_start_botguard_warmup", return_value=None),
+        ):
+            await client.init(auto_refresh=False, authuser=3)
+
+        assert fetch.call_args.kwargs["authuser"] == 3
+        assert client.authuser == 3
+        await client.close()
+
+    async def test_init_request_scopes_init_page_to_authuser(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 200
+        response.http_version = 2
+        response.raise_for_status = MagicMock()
+        session = MagicMock(spec=AsyncSession)
+        session.cookies = Cookies()
+        session.get = AsyncMock(return_value=response)
+
+        await _send_request(session, {}, authuser=2)
+
+        assert session.get.await_args is not None
+        assert session.get.await_args.args[0] == "https://gemini.google.com/u/2/app"
 
     async def test_init_starts_botguard_before_first_request(self):
         client = GeminiClient(cookies="__Secure-1PSID=psid")
@@ -2185,6 +2452,10 @@ class TestBotGuardUserAgent(unittest.TestCase):
         assert provider.timezone == "Asia/Ho_Chi_Minh"
         assert provider.user_agent == "Matched Firefox UA"
         assert provider.page_url == str(Endpoint.INIT)
+
+    def test_authuser_scopes_sidecar_page_url(self):
+        provider = BotGuardProvider("__Secure-1PSID=psid", authuser=2)
+        assert provider.page_url == "https://gemini.google.com/u/2/app"
 
     def test_client_passes_matched_firefox_user_agent_to_sidecar(self):
         with patch.dict(os.environ, {"GEMINI_BOTGUARD_UA": "Forced Chrome UA"}):

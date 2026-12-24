@@ -101,6 +101,7 @@ from .utils.model_header import (
     build_model_headers,
 )
 from .utils.process_session import ProcessSessionClient
+from .utils.urls import with_authuser, with_authuser_path
 
 # Cookies a Cookie header scopes to Gemini itself. Sent to the media download host
 # (lh3.google.com), they turn the download into a 403. OSID/__Secure-OSID are host-only;
@@ -562,6 +563,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self.verbose = verbose
                 self.watchdog_timeout = watchdog_timeout
                 self.impersonate = impersonate
+                effective_authuser = self.authuser if authuser is None else authuser
                 init_session = await get_access_token(
                     base_cookies=self.cookies,
                     proxy=self.proxy,
@@ -569,6 +571,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     impersonate=impersonate,
                     verify=self.kwargs.get("verify", True),
                     timeout=timeout,
+                    authuser=effective_authuser,
                 )
 
                 init_session.client.timeout = timeout
@@ -596,8 +599,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 self.push_id = init_session.push_id or DEFAULT_PUSH_ID
                 if timezone:
                     self.timezone = timezone
-                if authuser is not None:
-                    self.authuser = authuser
+                self.authuser = effective_authuser
                 self._sessionid = str(uuid.uuid4()).upper()
                 self._reqid = random.randint(10000, 99999)
                 self._personal_context_disabled = None
@@ -684,8 +686,11 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             self.close_task = None
 
         if self.refresh_task:
-            self.refresh_task.cancel()
+            refresh_task = self.refresh_task
             self.refresh_task = None
+            refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await refresh_task
 
         if self.activity_task:
             self.activity_task.cancel()
@@ -1068,7 +1073,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         if self._usage_query_signature and not refresh:
             return self._usage_query_signature
 
-        page = await self._live_client.get(Endpoint.USAGE_PAGE)
+        page_url = with_authuser(str(Endpoint.USAGE_PAGE), self.authuser)
+        page = await self._live_client.get(page_url)
         if page.status_code != 200:
             if page.status_code == 401:
                 self._mark_unauthenticated()
@@ -1089,7 +1095,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             seen: set[str] = set()
             for match in _USAGE_JS_ASSET_RE.finditer(page.text):
                 raw_url = unescape(match.group(1))
-                url = urljoin(str(Endpoint.USAGE_PAGE), raw_url)
+                url = urljoin(page_url, raw_url)
                 if not _is_trusted_https_url(url, _USAGE_ASSET_HOST_SUFFIXES):
                     if self.verbose:
                         logger.debug(f"Ignoring untrusted usage asset URL: {raw_url}")
@@ -1124,12 +1130,14 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         headers = {
             "Accept": "application/json",
             "Sec-Fetch-Mode": "cors",
+            "X-Goog-AuthUser": str(self.authuser),
             **Headers.REFERER.value,
             MODEL_HEADER_BIN_KEY: build_client_context_bin(
                 self._model_header_context(),
                 session_uuid=self._sessionid,
             ),
         }
+        graphql_url = with_authuser(str(Endpoint.GRAPHQL_USAGE), self.authuser)
         candidates: list[dict[str, Any]] = []
 
         def collect_usage_info(node: Any) -> None:
@@ -1146,7 +1154,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         for attempt in range(2):
             signature = await self._resolve_usage_query_signature()
             response = await self._live_client.get(
-                Endpoint.GRAPHQL_USAGE,
+                graphql_url,
                 params={
                     "query_signature": signature,
                     "variables": variables,
@@ -1166,8 +1174,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     response=response,
                 )
             try:
-                payload = msgspec.json.decode(response.text)
-            except msgspec.DecodeError as exc:
+                payload = extract_json_from_response(response.text)
+            except (TypeError, ValueError) as exc:
                 raise APIError("Failed to fetch usage info. Invalid response JSON.") from exc
 
             candidates = []
@@ -1712,6 +1720,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 user_agent=impersonated_user_agent(self.impersonate),
                 identity=self._botguard_identity(),
                 verbose=self.verbose,
+                authuser=self.authuser,
             )
         return self._botguard
 
@@ -2230,6 +2239,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                             verbose=self.verbose,
                             client_pctx=self.client_pctx,
                             upload_base_url=self.upload_base_url,
+                            authuser=self.authuser,
                         )
                         for file in files
                     )
@@ -2422,6 +2432,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                             verbose=self.verbose,
                             client_pctx=self.client_pctx,
                             upload_base_url=self.upload_base_url,
+                            authuser=self.authuser,
                         )
                         for file in files
                     )
@@ -3049,7 +3060,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 "hl": self.language,
                 "_reqid": _reqid,
                 "rt": "c",
-                "source-path": source_path,
+                "source-path": with_authuser_path(source_path, self.authuser),
             }
             if self.build_label:
                 params["bl"] = self.build_label
@@ -3074,10 +3085,12 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 **Headers.GEMINI.value,
                 **batch_exec_headers,
                 **Headers.SAME_DOMAIN.value,
+                "X-Goog-AuthUser": str(self.authuser),
             }
+            batch_exec_url = with_authuser(Endpoint.BATCH_EXEC, self.authuser)
 
             response = await self._live_client.post(
-                Endpoint.BATCH_EXEC,
+                batch_exec_url,
                 params=params,
                 headers=request_headers,
                 data={
@@ -3091,7 +3104,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
             if self.verbose:
                 logger.debug(
-                    f"HTTP Request: POST {Endpoint.BATCH_EXEC} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+                    f"HTTP Request: POST {batch_exec_url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
                 )
         except ReadTimeout:
             raise TimeoutError(
