@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import hashlib
 import io
 import mimetypes
 import os
@@ -23,6 +24,7 @@ from curl_cffi.requests.exceptions import ReadTimeout
 from .components import ChatMixin, ResearchMixin, SkillMixin
 from .constants import (
     ARTIFACTS_RE,
+    BROWSER_COOKIE_CACHE_KEY,
     BROWSER_TYPE,
     CARD_CONTENT_RE,
     COOKIE_1PSID,
@@ -69,6 +71,7 @@ from .types import (
 )
 from .types.thinking import ThinkingLevel, thinking_level_field
 from .utils import (
+    InitSession,
     RotationSettings,
     clear_cookies_cache,
     extract_citations,
@@ -88,6 +91,18 @@ from .utils import (
     upload_file,
 )
 from .utils.botguard import BotGuardProvider, impersonated_user_agent
+from .utils.cookie_store import (
+    acquire_shared_cookie_jar,
+    bind_session_cookies,
+    clone_cookies,
+    is_volatile_cookie_name,
+    mark_auth_cookies_updated,
+    mark_cookie_updated,
+    merge_session_cookies,
+    peek_shared_cookie_jar,
+    release_shared_cookie_jar,
+    wait_shared_cache_persist,
+)
 from .utils.media_tools import (
     ResolvedMediaSelection,
     extract_canvas_artifacts,
@@ -347,6 +362,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "_reqid",
         "_running",
         "_sessionid",
+        "_shared_cookie_identity",
         "_skills",  # From SkillMixin
         "_usage_info",
         "_usage_query_signature",
@@ -441,6 +457,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         self._cookie_snapshot: dict[str, str] = {}
         self._cookie_source: str = ""
         self._sessionid: str = str(uuid.uuid4()).upper()
+        self._shared_cookie_identity: str | None = None
         self._reqid: int = random.randint(10000, 99999)
         self._model_registry: dict[str, AvailableModel] = {}
         self._model_slugs: list[str] = []
@@ -502,15 +519,17 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
     @cookies.setter
     def cookies(self, value: Cookies | dict[str, str] | str):
         """Replace the cookies and the cache identity used for this session."""
-        jar = _cookie_jar(value)
-        if jar is value:
-            jar = Cookies(jar)
+        jar = clone_cookies(_cookie_jar(value))
         self._cookies = jar
         self._base_psid = extract_cookie_value(jar, COOKIE_1PSID)
         self._cache_key = None
+        self._cookie_source = ""
         if self.client:
-            self.client.cookies.clear()
-            self.client.cookies.update(jar)
+            # Detach this session from any shared jar before replacing its cookies.
+            if self._shared_cookie_identity is not None:
+                release_shared_cookie_jar(self._shared_cookie_identity, self.client.cookies)
+                self._shared_cookie_identity = None
+            bind_session_cookies(self.client, jar)
         # An explicit replacement starts a new baseline; closing should persist it.
         self._cookie_snapshot = {}
 
@@ -559,30 +578,116 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 return
 
             self._initializing = True
+            init_session: InitSession | None = None
             try:
                 self.verbose = verbose
                 self.watchdog_timeout = watchdog_timeout
                 self.impersonate = impersonate
                 effective_authuser = self.authuser if authuser is None else authuser
+                started_without_identity = not self._base_psid and not self._cache_key
+                started_with_explicit_cookies = bool(self._cookies.jar)
+                identity_is_browser = False
+                if not started_without_identity:
+                    cookie_identity = self._cache_key or self._base_psid or ""
+                elif started_with_explicit_cookies:
+                    material = "\n".join(
+                        f"{c.name}\t{c.domain}\t{c.path}\t{c.value}"
+                        for c in sorted(
+                            self._cookies.jar,
+                            key=lambda c: (str(c.name), str(c.domain), str(c.path), str(c.value)),
+                        )
+                    )
+                    cookie_identity = (
+                        "cookies:" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+                    )
+                else:
+                    cookie_identity = BROWSER_COOKIE_CACHE_KEY
+                    identity_is_browser = True
+
+                shared_jar = peek_shared_cookie_jar(cookie_identity)
+                had_shared_jar = shared_jar is not None
+                seed_jar = (
+                    clone_cookies(shared_jar, drop_expired=True)
+                    if shared_jar is not None
+                    else clone_cookies(self.cookies, drop_expired=True)
+                )
+                # Reference the live jar before awaiting init so every client
+                # using this identity shares response-arrival commit semantics.
+                shared_jar = acquire_shared_cookie_jar(cookie_identity, seed=seed_jar)
+                self._shared_cookie_identity = cookie_identity
+                auth_base_jar = clone_cookies(shared_jar, drop_expired=True)
+                auth_base_values = self._google_values_from_jar(auth_base_jar)
                 init_session = await get_access_token(
-                    base_cookies=self.cookies,
+                    base_cookies=auth_base_jar,
                     proxy=self.proxy,
                     verbose=self.verbose,
                     impersonate=impersonate,
                     verify=self.kwargs.get("verify", True),
                     timeout=timeout,
                     authuser=effective_authuser,
+                    use_cache=not had_shared_jar,
+                    live_jar=shared_jar,
                 )
 
+                is_guest = init_session.cookie_source == "Guest"
+                force_persist = False
+                if is_guest:
+                    # Guest fallback is not the declared account: detach from its
+                    # shared jar and cache identity so it can neither overwrite the
+                    # live jar nor persist anonymous cookies under the account cache.
+                    if self._shared_cookie_identity is not None:
+                        release_shared_cookie_jar(self._shared_cookie_identity, shared_jar)
+                        self._shared_cookie_identity = None
+                    self._base_psid = None
+                    self._cache_key = None
+                else:
+                    if self._shared_cookie_identity != cookie_identity:
+                        # close() ran while get_access_token was awaiting; reacquire
+                        # so this live jar is registered and owned again.
+                        shared_jar = acquire_shared_cookie_jar(cookie_identity, seed=shared_jar)
+                    self._shared_cookie_identity = cookie_identity
+                    direct_live_commit = init_session.client.cookies is shared_jar
+                    if not direct_live_commit:
+                        merge_session_cookies(
+                            shared_jar, init_session.client.cookies, auth_base_jar
+                        )
+                    if not had_shared_jar:
+                        mark_auth_cookies_updated(shared_jar, only_unmarked=direct_live_commit)
+                        force_persist = True
+                    bind_session_cookies(init_session.client, shared_jar)
                 init_session.client.timeout = timeout
                 self.client = init_session.client
                 self._cookie_source = init_session.cookie_source
-                self._cookies.update(self.client.cookies)
-                self._cookie_snapshot = self._google_cookie_values()
-                if not self._base_psid:
-                    self._base_psid = init_session.base_psid
-                if init_session.cache_key:
-                    self._cache_key = init_session.cache_key
+                self._cookies = clone_cookies(self.client.cookies)
+                self._cookie_snapshot = auth_base_values
+                if started_without_identity:
+                    if identity_is_browser:
+                        # Keep the stable browser cache slot for browser-imported sessions
+                        # even when a second client joins an already-live shared jar.
+                        if init_session.cache_key:
+                            self._cache_key = init_session.cache_key
+                        elif (
+                            not is_guest
+                            and shared_jar is not None
+                            and extract_cookie_value(shared_jar, COOKIE_1PSID)
+                        ):
+                            self._cache_key = BROWSER_COOKIE_CACHE_KEY
+                        self._base_psid = None
+                    elif started_with_explicit_cookies:
+                        # Explicit cookies without a stable PSID must not claim the
+                        # browser cache slot or share another client's session.
+                        self._cache_key = None
+                        self._base_psid = None
+                else:
+                    if not self._base_psid:
+                        self._base_psid = init_session.base_psid
+                    if init_session.cache_key:
+                        self._cache_key = init_session.cache_key
+                persist_identity = (
+                    self._cache_key or self._base_psid if self._cookie_source != "Guest" else None
+                )
+                if persist_identity:
+                    shared_jar.__dict__["_gemini_cache_identity"] = persist_identity
                 self.access_token = init_session.access_token
                 self.server_token = init_session.server_token
                 self.api_key = init_session.api_key
@@ -630,7 +735,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 )
                 current_cookies = self._google_cookie_values()
                 if not sidecar_changed:
-                    if current_cookies != previous_cookies:
+                    if current_cookies != previous_cookies or force_persist:
                         if await self._persist_cookie_cache(previous_cookies):
                             self._cookie_snapshot = current_cookies
                     else:
@@ -656,7 +761,23 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 if isinstance(exc, AuthError):
                     self._mark_unauthenticated()
                 self._running = False
+                if self.client is None and init_session is not None:
+                    with contextlib.suppress(Exception):
+                        await init_session.client.close()
                 await self.close()
+                raise
+            except asyncio.CancelledError:
+                self._running = False
+                try:
+                    if self.client is None and init_session is not None:
+                        with contextlib.suppress(Exception):
+                            await init_session.client.close()
+                    with contextlib.suppress(Exception):
+                        await self.close()
+                finally:
+                    if self._shared_cookie_identity is not None:
+                        release_shared_cookie_jar(self._shared_cookie_identity)
+                        self._shared_cookie_identity = None
                 raise
             finally:
                 self._initializing = False
@@ -681,31 +802,38 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         was_running = self._running
         self._running = False
 
-        if self.close_task:
-            self.close_task.cancel()
-            self.close_task = None
+        closing_jar: Cookies | None = None
+        try:
+            if self.close_task:
+                self.close_task.cancel()
+                self.close_task = None
 
-        if self.refresh_task:
-            refresh_task = self.refresh_task
-            self.refresh_task = None
-            refresh_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await refresh_task
+            if self.refresh_task:
+                refresh_task = self.refresh_task
+                self.refresh_task = None
+                refresh_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await refresh_task
 
-        if self.activity_task:
-            self.activity_task.cancel()
-            self.activity_task = None
+            if self.activity_task:
+                self.activity_task.cancel()
+                self.activity_task = None
 
-        await self._close_botguard()
-        if self.client:
-            if self._process_session:
-                try:
-                    await self._process_session.close()
-                finally:
-                    self._process_session = None
-            self._cookies.update(self.client.cookies)
-            await self.client.close()
-            self.client = None
+            await self._close_botguard()
+            if self.client:
+                if self._process_session:
+                    try:
+                        await self._process_session.close()
+                    finally:
+                        self._process_session = None
+                closing_jar = self.client.cookies
+                self._cookies = clone_cookies(closing_jar)
+                await self.client.close()
+                self.client = None
+        finally:
+            if self._shared_cookie_identity is not None:
+                release_shared_cookie_jar(self._shared_cookie_identity, closing_jar)
+                self._shared_cookie_identity = None
 
         # Only save cookies if the client was running and successfully initialized.
         # When init() fails (e.g. network/DNS error), self._cookies only contains uninitialized
@@ -720,12 +848,17 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             logger.debug("Skipping cookie cache write: the session is not authenticated.")
             return
 
+        if self._cookie_source == "Guest":
+            logger.debug("Skipping cookie cache write: guest fallback session.")
+            return
+
         current_psid = extract_cookie_value(self._cookies, COOKIE_1PSID)
         if not self._base_psid and not self._cache_key and not current_psid:
             logger.debug("Skipping cookie cache write: cache identity not found.")
             return
 
         try:
+            await asyncio.to_thread(wait_shared_cache_persist)
             await asyncio.to_thread(
                 save_cookies,
                 self._cookies,
@@ -1128,10 +1261,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         self._check_account_status(raise_error=True)
         variables = msgspec.json.encode(_USAGE_QUERY_VARIABLES).decode("utf-8")
         headers = {
-            "Accept": "application/json",
-            "Sec-Fetch-Mode": "cors",
-            "X-Goog-AuthUser": str(self.authuser),
-            **Headers.REFERER.value,
+            **Headers.USAGE.value,
             MODEL_HEADER_BIN_KEY: build_client_context_bin(
                 self._model_header_context(),
                 session_uuid=self._sessionid,
@@ -1476,18 +1606,22 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "COMPASS",
     )
 
-    def _google_cookie_values(self) -> dict[str, str]:
+    @staticmethod
+    def _google_values_from_jar(jar: Cookies) -> dict[str, str]:
         values: dict[str, str] = {}
-        for cookie in self.cookies.jar:
+        for cookie in jar.jar:
             if not cookie.name or cookie.name in values:
                 continue
             domain = (cookie.domain or "").lstrip(".").lower()
             if domain != "google.com" and not domain.endswith(".google.com"):
                 continue
-            if cookie.is_expired() or not cookie.value:
+            if cookie.is_expired():
                 continue
             values[cookie.name] = str(cookie.value)
         return values
+
+    def _google_cookie_values(self) -> dict[str, str]:
+        return self._google_values_from_jar(self.cookies)
 
     def _google_cookie_entries(self) -> list[dict[str, Any]]:
         """Serialize Google cookies with their domain attributes for the sidecar."""
@@ -1523,16 +1657,23 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         values = self._google_cookie_values()
         return "; ".join(f"{name}={value}" for name, value in values.items())
 
-    def _google_cookie_baseline(self) -> dict[tuple[str, str, str], str]:
-        """Snapshot cookie values keyed by name, normalized domain, and path."""
-        baseline: dict[tuple[str, str, str], str] = {}
+    def _google_cookie_baseline(
+        self,
+    ) -> dict[tuple[str, str, str], tuple[str, Any, bool, bool]]:
+        """Snapshot cookie state keyed by name, normalized domain, and path."""
+        baseline: dict[tuple[str, str, str], tuple[str, Any, bool, bool]] = {}
         for cookie in self.cookies.jar:
-            if not cookie.name or not cookie.value or cookie.is_expired():
+            if not cookie.name or cookie.is_expired():
                 continue
             domain = (cookie.domain or "").lstrip(".").lower()
             if domain != "google.com" and not domain.endswith(".google.com"):
                 continue
-            baseline[(str(cookie.name), domain, str(cookie.path or "/"))] = str(cookie.value)
+            baseline[(str(cookie.name), domain, str(cookie.path or "/"))] = (
+                str(cookie.value),
+                cookie.expires,
+                bool(cookie.discard),
+                bool(cookie.secure),
+            )
         return baseline
 
     @staticmethod
@@ -1554,7 +1695,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
     def _apply_sidecar_cookies(
         self,
         exported: list[dict[str, Any]],
-        baseline: dict[tuple[str, str, str], str] | None = None,
+        baseline: dict[tuple[str, str, str], tuple[str, Any, bool, bool]] | None = None,
     ) -> bool:
         """Merge cookies exported by the sidecar into the canonical Python jar."""
         if not exported or self.client is None:
@@ -1576,6 +1717,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 existing[key] = cookie
 
         changed = False
+        changed_auth_keys: set[tuple[str, str, str]] = set()
         now = time.time()
         for item in exported:
             if not isinstance(item, dict):
@@ -1603,17 +1745,38 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             key = (str(name), normalized_domain, path)
             current = existing.get(key)
             if current is not None:
-                if baseline is not None and key in baseline and baseline[key] != current.value:
-                    continue
+                if baseline is not None:
+                    if key not in baseline:
+                        # A concurrent client added this cookie after the baseline
+                        # snapshot; keep the live value instead of a stale export.
+                        continue
+                    base_value, base_expires, base_discard, base_secure = baseline[key]
+                    if base_value != str(current.value):
+                        continue
+                    metadata_changed = (
+                        current.expires != base_expires
+                        or bool(current.discard) != bool(base_discard)
+                        or bool(current.secure) != bool(base_secure)
+                    )
+                    if metadata_changed and str(value) == str(current.value):
+                        # A concurrent client refreshed expiry/secure flags without
+                        # changing the value; do not let a stale export revert them.
+                        continue
                 if current.value != str(value):
                     current.value = str(value)
                     changed = True
+                    if not is_volatile_cookie_name(str(name)):
+                        changed_auth_keys.add(key)
                 if self._set_cookie_expiry(current, expires):
                     changed = True
+                    if not is_volatile_cookie_name(str(name)):
+                        changed_auth_keys.add(key)
                 secure = bool(item.get("secure", True))
                 if bool(current.secure) != secure:
                     current.secure = secure
                     changed = True
+                    if not is_volatile_cookie_name(str(name)):
+                        changed_auth_keys.add(key)
                 continue
             if baseline is not None and key in baseline and key not in expired_keys:
                 continue
@@ -1656,20 +1819,29 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 changed = True
             existing[key] = cookie
             changed = True
+            if not is_volatile_cookie_name(str(name)):
+                changed_auth_keys.add(key)
         if changed:
-            self._cookies.update(jar)
+            self._cookies = clone_cookies(jar)
+            if changed_auth_keys:
+                ts = time.time()
+                for key in changed_auth_keys:
+                    mark_cookie_updated(jar, key, ts)
         return changed
 
     async def _persist_cookie_cache(self, previous: dict[str, str]) -> bool:
         if self.account_status == AccountStatus.UNAUTHENTICATED:
             return False
+        if self._cookie_source == "Guest":
+            return False
         current_psid = extract_cookie_value(self.cookies, COOKIE_1PSID)
         if not self._base_psid and not self._cache_key and not current_psid:
             return False
         try:
+            snapshot = clone_cookies(self.cookies)
             await asyncio.to_thread(
                 save_cookies,
-                self.cookies,
+                snapshot,
                 base_psid=self._base_psid,
                 verbose=self.verbose,
                 cache_key=self._cache_key,
@@ -1685,7 +1857,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         botguard: BotGuardProvider | None,
         *,
         previous: dict[str, str] | None = None,
-        baseline: dict[tuple[str, str, str], str] | None = None,
+        baseline: dict[tuple[str, str, str], tuple[str, Any, bool, bool]] | None = None,
     ) -> bool:
         if botguard is None:
             return False
@@ -3085,7 +3257,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 **Headers.GEMINI.value,
                 **batch_exec_headers,
                 **Headers.SAME_DOMAIN.value,
-                "X-Goog-AuthUser": str(self.authuser),
             }
             batch_exec_url = with_authuser(Endpoint.BATCH_EXEC, self.authuser)
 

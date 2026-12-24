@@ -20,6 +20,13 @@ class TestAuthuserUrlHelpers(unittest.TestCase):
             == "https://gemini.google.com/u/2/app"
         )
         assert with_authuser("https://gemini.google.com/app", 0) == "https://gemini.google.com/app"
+        assert (
+            with_authuser("https://gemini.google.com/u/1/app?hl=en#frag", 0)
+            == "https://gemini.google.com/app?hl=en#frag"
+        )
+        assert (
+            with_authuser("https://gemini.google.com/u/0/app", 0) == "https://gemini.google.com/app"
+        )
 
     def test_with_authuser_path_scopes_and_replaces_existing_prefix(self):
         assert with_authuser_path("/app", 2) == "/u/2/app"
@@ -27,6 +34,8 @@ class TestAuthuserUrlHelpers(unittest.TestCase):
         assert with_authuser_path("/u/1/app", 2) == "/u/2/app"
         assert with_authuser_path("/u/1", 2) == "/u/2"
         assert with_authuser_path("/app", 0) == "/app"
+        assert with_authuser_path("/u/2/app", 0) == "/app"
+        assert with_authuser_path("/u/2", 0) == "/"
         assert with_authuser_path("/app", -1) == "/app"
 
     def test_with_authuser_query_preserves_and_replaces_authuser(self):
@@ -46,3 +55,10 @@ class TestAuthuserUrlHelpers(unittest.TestCase):
         original = "https://push.clients6.google.com/upload/?upload_schema=agent_skills"
         assert with_authuser_query(original, 0) == original
         assert with_authuser_query(original, -1) == original
+        assert (
+            with_authuser_query(
+                "https://push.clients6.google.com/upload/?upload_schema=agent_skills&authuser=1",
+                0,
+            )
+            == "https://push.clients6.google.com/upload/?upload_schema=agent_skills"
+        )

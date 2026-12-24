@@ -1,8 +1,9 @@
+import contextlib
 import re
 import time
 from http.cookiejar import Cookie
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
 import msgspec
@@ -36,6 +37,12 @@ from gemini_webapi.exceptions import (
     TimeoutError as GeminiTimeoutError,
 )
 
+from .cookie_store import (
+    SharedCookieSession,
+    bind_session_cookies,
+    clone_cookie,
+    clone_cookies,
+)
 from .decorators import (
     execute_with_retry,
     is_transient_network_error,
@@ -170,8 +177,23 @@ def _jar_set(
     domain: str,
     path: str = _COOKIE_PATH,
     secure: bool = True,
+    *,
+    expires: float | int | None = None,
+    discard: bool | None = None,
+    rest: dict[str, Any] | None = None,
 ) -> None:
-    """Set a cookie while keeping ``__Host-`` cookies host-only."""
+    """Set a cookie while keeping ``__Host-`` host-only and preserving metadata."""
+    expires_ts = (
+        int(expires)
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0
+        else None
+    )
+    is_discard = expires_ts is None if discard is None else bool(discard)
+    rest_data: dict[str, str] = (
+        {str(key): ("" if val is None else str(val)) for key, val in rest.items()}
+        if rest is not None
+        else {"HttpOnly": ""}
+    )
     if name.startswith("__Host-"):
         host = str(domain or "").strip()
         if not host or host.lstrip(".").lower() == _DOMAIN_NAME:
@@ -191,35 +213,48 @@ def _jar_set(
                 path="/",
                 path_specified=True,
                 secure=True,
-                expires=None,
-                discard=True,
+                expires=expires_ts,
+                discard=is_discard,
                 comment=None,
                 comment_url=None,
-                rest={"HttpOnly": ""},
+                rest=rest_data,
                 rfc2109=False,
             )
         )
         return
-    jar.set(name, value, domain=domain, path=path, secure=secure)
+    jar.jar.set_cookie(
+        Cookie(
+            version=0,
+            name=name,
+            value=value,
+            port=None,
+            port_specified=False,
+            domain=domain,
+            domain_specified=bool(domain),
+            domain_initial_dot=str(domain).startswith("."),
+            path=path,
+            path_specified=bool(path),
+            secure=bool(secure),
+            expires=expires_ts,
+            discard=is_discard,
+            comment=None,
+            comment_url=None,
+            rest=rest_data,
+            rfc2109=False,
+        )
+    )
 
 
 def _to_jar(base_cookies: dict | Cookies) -> Cookies:
-    """Normalize user provided cookies into a `Cookies` jar, dropping expired/empty ones."""
+    """Normalize user provided cookies into a `Cookies` jar, dropping expired ones."""
     jar = Cookies()
     if isinstance(base_cookies, Cookies):
         for cookie in base_cookies.jar:
-            if cookie.value and not cookie.is_expired():
-                _jar_set(
-                    jar,
-                    str(cookie.name),
-                    str(cookie.value),
-                    domain=cookie.domain,
-                    path=cookie.path,
-                    secure=cookie.secure,
-                )
+            if not cookie.is_expired():
+                jar.jar.set_cookie(clone_cookie(cookie))
     else:
         for name, value in base_cookies.items():
-            if value:
+            if value is not None:
                 _jar_set(
                     jar,
                     name,
@@ -263,13 +298,13 @@ def _load_cached_jar(
         return None
     cookies_data = cookies_data["cookies"]
 
-    result = Cookies(jar) if jar is not None else Cookies()
+    result = clone_cookies(jar) if jar is not None else Cookies()
     now = time.time()
     for cookie in cookies_data:
         if not isinstance(cookie, dict):
             continue
         name, value = cookie.get("name"), cookie.get("value")
-        if not isinstance(name, str) or not name or not isinstance(value, str) or not value:
+        if not isinstance(name, str) or not name or not isinstance(value, str):
             continue
 
         expires = cookie.get("expires")
@@ -293,7 +328,15 @@ def _load_cached_jar(
         raw_path = cookie.get("path")
         path = raw_path if isinstance(raw_path, str) and raw_path else _COOKIE_PATH
         try:
-            _jar_set(result, name, value, domain=domain, path=path, secure=True)
+            _jar_set(
+                result,
+                name,
+                value,
+                domain=domain,
+                path=path,
+                secure=True,
+                expires=expires,
+            )
         except Exception:
             continue
 
@@ -313,7 +356,7 @@ def _jar_from_browser_cookies(cookie_list: list[dict]) -> Cookies:
     for cookie in cookie_list:
         name = cookie.get("name")
         value = cookie.get("value")
-        if not name or not value:
+        if not name or not isinstance(value, str):
             continue
         domain = str(
             cookie.get("domain")
@@ -332,6 +375,7 @@ def _jar_from_browser_cookies(cookie_list: list[dict]) -> Cookies:
             domain=domain,
             path=str(cookie.get("path") or _COOKIE_PATH),
             secure=True,
+            expires=expires,
         )
     return jar
 
@@ -342,7 +386,7 @@ def _fill_missing(jar: Cookies, extra: Cookies) -> Cookies:
     Values already present in `jar` always win, so cached or user provided cookies
     never get overwritten by freshly issued anonymous ones.
     """
-    merged = Cookies(jar)
+    merged = clone_cookies(jar)
     known = {str(c.name) for c in jar.jar}
     for cookie in extra.jar:
         if str(cookie.name) not in known:
@@ -353,6 +397,9 @@ def _fill_missing(jar: Cookies, extra: Cookies) -> Cookies:
                 domain=cookie.domain,
                 path=cookie.path,
                 secure=cookie.secure,
+                expires=cookie.expires,
+                discard=cookie.discard,
+                rest=getattr(cookie, "_rest", None),
             )
 
     return merged
@@ -452,6 +499,8 @@ async def get_access_token(
     verify: bool = True,
     timeout: float | None = None,
     authuser: int = 0,
+    use_cache: bool = True,
+    live_jar: Cookies | None = None,
 ) -> InitSession:
     """Send a get request to gemini.google.com for each group of available cookies and return
     the value of "SNlM0e" as access token on the first successful request.
@@ -482,6 +531,14 @@ async def get_access_token(
         Request timeout for init and preflight requests in seconds.
     authuser: `int`, optional
         Signed-in Google account slot (the ``/u/N`` index); defaults to the default account.
+    use_cache: `bool`, optional
+        Whether to layer the persisted cookie cache on top of ``base_cookies``.
+        Callers sharing a live in-memory cookie jar disable this so an older cache
+        file cannot overwrite newer cookies already observed by another client.
+    live_jar: `Cookies | None`, optional
+        Existing live shared jar used directly for the init request so response
+        ``Set-Cookie`` changes commit into it at response-arrival time, matching
+        browser profile cookie semantics. If omitted, attempts use cookie copies.
 
     Returns
     -------
@@ -504,7 +561,7 @@ async def get_access_token(
 
     """
     if timeout is not None:
-        client = AsyncSession(
+        client = SharedCookieSession(
             impersonate=impersonate,
             proxy=proxy,
             allow_redirects=CurlFollow.SAFE,
@@ -513,13 +570,15 @@ async def get_access_token(
             timeout=timeout,
         )
     else:
-        client = AsyncSession(
+        client = SharedCookieSession(
             impersonate=impersonate,
             proxy=proxy,
             allow_redirects=CurlFollow.SAFE,
             http_version=CurlHttpVersion.NONE,
             verify=verify,
         )
+    if live_jar is not None:
+        bind_session_cookies(client, live_jar)
 
     try:
         # Phase 1: Collect offline cookie groups without touching browser storage yet.
@@ -545,14 +604,21 @@ async def get_access_token(
 
         if base_psid:
             cache_file = get_cookies_cache_path(base_psid=base_psid, verbose=verbose)
-            if cache_file is not None and cache_file.is_file():
+            if use_cache and cache_file is not None and cache_file.is_file():
                 if (jar := _load_cached_jar(cache_file, jar=base_jar, verbose=verbose)) is not None:
                     register(jar, "Cache", base_psid, pinned_base_psid=base_psid)
-            elif verbose:
+            elif verbose and use_cache:
                 logger.debug("Skipping loading cached cookies. Cache file not found.")
 
+            if live_jar is not None:
+                register(
+                    live_jar,
+                    "Base Cookies",
+                    base_psid,
+                    pinned_base_psid=base_psid,
+                )
             register(
-                Cookies(base_jar),
+                clone_cookies(base_jar),
                 "Base Cookies",
                 base_psid,
                 pinned_base_psid=base_psid,
@@ -562,7 +628,13 @@ async def get_access_token(
             # identifying the cache from browser cookie values, which can rotate or
             # disappear after the browser logs out and signs in again.
             cache_file = get_cookies_cache_path(cache_key=BROWSER_COOKIE_CACHE_KEY, verbose=verbose)
-            if cache_file is not None and cache_file.is_file():
+            base_has_explicit_cookies = bool(_jar_signature(base_jar))
+            if (
+                use_cache
+                and not base_has_explicit_cookies
+                and cache_file is not None
+                and cache_file.is_file()
+            ):
                 if (jar := _load_cached_jar(cache_file, verbose=verbose)) is not None:
                     register(
                         jar,
@@ -570,8 +642,17 @@ async def get_access_token(
                         extract_cookie_value(jar, COOKIE_1PSID),
                         pinned_cache_key=BROWSER_COOKIE_CACHE_KEY,
                     )
-            elif verbose:
+            elif verbose and use_cache and not base_has_explicit_cookies:
                 logger.debug("Skipping loading cached cookies. Cache file not found.")
+            if live_jar is not None:
+                register(
+                    live_jar,
+                    "Base Cookies",
+                    extract_cookie_value(live_jar, COOKIE_1PSID),
+                    pinned_cache_key=BROWSER_COOKIE_CACHE_KEY,
+                )
+            if _jar_signature(base_jar):
+                register(clone_cookies(base_jar), "Base Cookies", None)
             if verbose and not cookie_jars_to_test:
                 logger.debug("Skipping loading base cookies. __Secure-1PSID is not provided.")
 
@@ -588,8 +669,27 @@ async def get_access_token(
                 tried_jars.add(signature)
 
                 attempts += 1
+                is_live_candidate = live_jar is not None and jar is live_jar
+                if is_live_candidate:
+                    assert live_jar is not None
+                    bind_session_cookies(client, live_jar)
+                elif live_jar is not None and client.cookies is live_jar:
+                    # Never let a fallback attempt clear the live shared jar.
+                    bind_session_cookies(client, Cookies())
 
-                async def _send(target_jar: Cookies = jar) -> Response:
+                async def _send(
+                    target_jar: Cookies = jar, use_live_jar: bool = is_live_candidate
+                ) -> Response:
+                    if use_live_jar:
+                        init_url = with_authuser(str(Endpoint.INIT), authuser)
+                        response = await client.get(init_url, headers=Headers.GEMINI.value)
+                        if verbose:
+                            logger.debug(
+                                f"HTTP Request: GET {init_url} [{response.status_code}] "
+                                f"(HTTP/{format_http_version(response.http_version)})"
+                            )
+                        response.raise_for_status()
+                        return response
                     return await _send_request(
                         client, target_jar, verbose=verbose, authuser=authuser
                     )
@@ -688,7 +788,10 @@ async def get_access_token(
         # dedicated stable browser cache slot above.
         browser_entries: list[tuple[Cookies, str, str | None, str | None]] = []
         try:
-            if browser_cookies := load_browser_cookies(domain_name=_DOMAIN_NAME, verbose=verbose):
+            allow_browser_cookies = bool(base_psid) or not _jar_signature(base_jar)
+            if allow_browser_cookies and (
+                browser_cookies := load_browser_cookies(domain_name=_DOMAIN_NAME, verbose=verbose)
+            ):
                 for browser, cookie_list in browser_cookies.items():
                     temp_cookies = {c["name"]: c["value"] for c in cookie_list}
                     secure_1psid = temp_cookies.get(COOKIE_1PSID)
@@ -756,6 +859,8 @@ async def get_access_token(
         try:
             # Start from a clean jar, otherwise cookies left over from the failed
             # attempts above would leak into the preflight and guest sessions
+            if live_jar is not None and client.cookies is live_jar:
+                bind_session_cookies(client, Cookies())
             client.cookies.clear()
 
             async def _fetch_preflight() -> Cookies:
@@ -822,6 +927,7 @@ async def get_access_token(
             f"Failed to initialize client after {attempts} attempts. SECURE_1PSIDTS "
             "could get expired frequently, please make sure cookie values are up to date."
         )
-    except Exception:
-        await client.close()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await client.close()
         raise

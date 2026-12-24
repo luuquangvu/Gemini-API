@@ -9,7 +9,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlencode, urlsplit
@@ -30,6 +30,13 @@ from gemini_webapi.constants import (
 from gemini_webapi.exceptions import AuthError
 
 from .atomic import atomic_write_bytes
+from .cookie_store import (
+    apply_cached_cookie_entry,
+    cookie_updated_at,
+    is_volatile_cookie_name,
+    mark_cookie_updated,
+    should_keep_local_cookie,
+)
 from .logger import logger
 from .parsing import extract_json_from_response
 
@@ -151,6 +158,22 @@ def _read_rotation_schedule(path: Path) -> tuple[float | None, float | None]:
     )
 
 
+def _read_rotated_cookie_names(path: Path) -> list[str] | None:
+    data = _read_cache_data(path)
+    if data is None:
+        return None
+    names = data.get("rotated_cookies")
+    if not isinstance(names, list):
+        return None
+    return sorted(
+        {
+            name
+            for name in names
+            if isinstance(name, str) and name and not is_volatile_cookie_name(name)
+        }
+    )
+
+
 def _read_cached_entries(path: Path) -> list[dict[str, Any]]:
     """Read and validate cached Google cookie entries from a cache file."""
     data = _read_cache_data(path)
@@ -162,7 +185,7 @@ def _read_cached_entries(path: Path) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         name, value = item.get("name"), item.get("value")
-        if not isinstance(name, str) or not name or not isinstance(value, str) or not value:
+        if not isinstance(name, str) or not name or not isinstance(value, str):
             continue
         raw_domain = item.get("domain")
         domain = raw_domain if isinstance(raw_domain, str) and raw_domain else ".google.com"
@@ -177,6 +200,13 @@ def _read_cached_entries(path: Path) -> list[dict[str, Any]]:
             expires = None
         raw_path = item.get("path")
         entry_path = raw_path if isinstance(raw_path, str) and raw_path else "/"
+        updated_at = item.get("updated_at")
+        if (
+            isinstance(updated_at, bool)
+            or not isinstance(updated_at, (int, float))
+            or updated_at <= 0
+        ):
+            updated_at = 0.0
         entries.append(
             {
                 "name": name,
@@ -184,23 +214,67 @@ def _read_cached_entries(path: Path) -> list[dict[str, Any]]:
                 "domain": domain,
                 "path": entry_path,
                 "expires": expires,
+                "updated_at": float(updated_at),
             }
         )
     return entries
 
 
-def _apply_cached_entries(cookies: Cookies, entries: list[dict[str, Any]]) -> None:
+def _apply_cached_entries(
+    cookies: Cookies,
+    entries: list[dict[str, Any]],
+    *,
+    only_names: Iterable[str] | None = None,
+) -> None:
+    allowed = set(only_names) if only_names is not None else None
     for entry in entries:
+        name = entry["name"]
+        if is_volatile_cookie_name(name):
+            continue
+        if allowed is not None and name not in allowed:
+            continue
+        if should_keep_local_cookie(cookies, entry):
+            continue
         try:
-            cookies.set(
-                entry["name"],
-                entry["value"],
-                domain=entry["domain"],
-                path=entry["path"],
-                secure=True,
-            )
+            apply_cached_cookie_entry(cookies, entry)
         except Exception:
             continue
+
+
+def _current_cookie_values(cookies: Cookies) -> dict[str, str]:
+    return {str(cookie.name): str(cookie.value) for cookie in cookies.jar if cookie.name}
+
+
+def _cookie_state_map(cookies: Cookies) -> dict[tuple[str, str, str], tuple[str, Any]]:
+    state: dict[tuple[str, str, str], tuple[str, Any]] = {}
+    for cookie in cookies.jar:
+        key = (
+            str(cookie.name),
+            str(cookie.domain or "").lstrip(".").lower(),
+            str(cookie.path or "/"),
+        )
+        state[key] = (str(cookie.value), cookie.expires)
+    return state
+
+
+def _changed_cookie_keys(
+    before: dict[tuple[str, str, str], tuple[str, Any]], cookies: Cookies
+) -> list[tuple[str, str, str]]:
+    after = _cookie_state_map(cookies)
+    changed: list[tuple[str, str, str]] = []
+    for key, state in after.items():
+        if before.get(key) != state:
+            changed.append(key)
+    for key in before:
+        if key not in after:
+            changed.append(key)
+    return sorted(changed)
+
+
+def _changed_cookie_names(
+    before: dict[tuple[str, str, str], tuple[str, Any]], cookies: Cookies
+) -> list[str]:
+    return sorted({key[0] for key in _changed_cookie_keys(before, cookies)})
 
 
 def _remove_cache_file(path: Path, verbose: bool = False) -> None:
@@ -422,25 +496,48 @@ async def rotate_1psidts(
     try:
         settings = rotation_settings or RotationSettings()
         had_context = client in _ROTATION_CONTEXTS
-        context = await _get_rotation_context(client, verbose=verbose, settings=settings)
-        now = time.time()
+        context_failure_now = time.time()
         cached_interval, next_rotation_at = _read_rotation_schedule(path)
+        try:
+            context = await _get_rotation_context(client, verbose=verbose, settings=settings)
+        except Exception:
+            if next_rotation_at is None or context_failure_now >= next_rotation_at:
+                failed_interval = max(60.0, (cached_interval or _DEFAULT_ROTATION_INTERVAL) * 2)
+                with contextlib.suppress(OSError):
+                    _save_cookies_unlocked(
+                        client.cookies,
+                        path,
+                        previous=_current_cookie_values(client.cookies),
+                        rotation_interval=failed_interval,
+                        next_rotation_at=time.time() + failed_interval,
+                    )
+            raise
+        now = time.time()
         if next_rotation_at is not None:
             if now < next_rotation_at:
                 if entries := _read_cached_entries(path):
-                    _apply_cached_entries(client.cookies, entries)
+                    _apply_cached_entries(
+                        client.cookies,
+                        entries,
+                        only_names=_read_rotated_cookie_names(path),
+                    )
                 remaining = next_rotation_at - now
                 if verbose:
                     logger.debug(f"Rotation skipped, next attempt due in {remaining:.0f}s.")
                 return extract_cookie_value(client.cookies, COOKIE_1PSIDTS), remaining
         elif defer_if_unscheduled:
             if entries := _read_cached_entries(path):
-                _apply_cached_entries(client.cookies, entries)
+                _apply_cached_entries(
+                    client.cookies,
+                    entries,
+                    only_names=_read_rotated_cookie_names(path),
+                )
             deferred_interval = max(60.0, cached_interval or _DEFAULT_ROTATION_INTERVAL)
             with contextlib.suppress(OSError):
                 _save_cookies_unlocked(
                     client.cookies,
                     path,
+                    previous=_current_cookie_values(client.cookies),
                     rotation_interval=deferred_interval,
                     next_rotation_at=now + deferred_interval,
                 )
@@ -451,7 +548,11 @@ async def rotate_1psidts(
             return extract_cookie_value(client.cookies, COOKIE_1PSIDTS), deferred_interval
         elif path.is_file() and now - path.stat().st_mtime <= 60:
             if entries := _read_cached_entries(path):
-                _apply_cached_entries(client.cookies, entries)
+                _apply_cached_entries(
+                    client.cookies,
+                    entries,
+                    only_names=_read_rotated_cookie_names(path),
+                )
             if verbose:
                 logger.debug("Rotation skipped, cache is still fresh (< 60s).")
             return extract_cookie_value(client.cookies, COOKIE_1PSIDTS), None
@@ -461,6 +562,7 @@ async def rotate_1psidts(
             _save_cookies_unlocked(
                 client.cookies,
                 path,
+                previous=_current_cookie_values(client.cookies),
                 rotation_interval=current_interval,
                 next_rotation_at=time.time() + current_interval,
             )
@@ -468,6 +570,7 @@ async def rotate_1psidts(
         if not had_context:
             await asyncio.sleep(random.uniform(0, 1))
 
+        before_cookie_state = _cookie_state_map(client.cookies)
         headers = {
             **Headers.ROTATE_COOKIES.value,
             "Referer": context.page_url,
@@ -506,18 +609,26 @@ async def rotate_1psidts(
                 _save_cookies_unlocked(
                     client.cookies,
                     path,
+                    previous=_current_cookie_values(client.cookies),
                     rotation_interval=failed_interval,
                     next_rotation_at=time.time() + failed_interval,
                 )
             raise
 
         effective_interval = rotation_interval or current_interval
+        changed_keys = _changed_cookie_keys(before_cookie_state, client.cookies)
+        changed_names = sorted({key[0] for key in changed_keys})
+        now = time.time()
+        for key in changed_keys:
+            if not is_volatile_cookie_name(key[0]):
+                mark_cookie_updated(client.cookies, key, now)
         _save_cookies_unlocked(
             client.cookies,
             path,
             verbose=verbose,
             rotation_interval=effective_interval,
             next_rotation_at=time.time() + effective_interval,
+            rotated_cookie_names=changed_names or None,
         )
         if rotation_interval is None:
             if verbose:
@@ -572,14 +683,34 @@ def _save_cookies_unlocked(
     previous: Mapping[str, str] | None = None,
     rotation_interval: float | None = None,
     next_rotation_at: float | None = None,
+    rotated_cookie_names: Iterable[str] | None = None,
 ) -> None:
     """Save cookies while preserving newer cache entries from concurrent clients."""
+    existing_data = _read_cache_data(path)
     if rotation_interval is None or next_rotation_at is None:
         stored_interval, stored_next = _read_rotation_schedule(path)
         rotation_interval = stored_interval if rotation_interval is None else rotation_interval
         next_rotation_at = stored_next if next_rotation_at is None else next_rotation_at
     existing = {entry["name"]: entry for entry in _read_cached_entries(path)}
     merged = dict(existing)
+    existing_rotated_raw = (existing_data or {}).get("rotated_cookies")
+    rotated_names: set[str] = (
+        {
+            name
+            for name in existing_rotated_raw
+            if isinstance(name, str) and name and not is_volatile_cookie_name(name)
+        }
+        if isinstance(existing_rotated_raw, list)
+        else set()
+    )
+    if rotated_cookie_names is not None:
+        rotated_names.update(
+            name
+            for name in rotated_cookie_names
+            if isinstance(name, str) and name and not is_volatile_cookie_name(name)
+        )
+    now = time.time()
+    present_names: set[str] = set()
     for cookie in cookies.jar:
         is_auth_cookie = cookie.name in [COOKIE_1PSID, COOKIE_1PSIDTS]
         domain = cookie.domain.lstrip(".").lower() if cookie.domain else ""
@@ -588,25 +719,65 @@ def _save_cookies_unlocked(
             is_auth_cookie or cookie.expires is None or not cookie.is_expired()
         ):
             continue
+        present_names.add(cookie.name)
         current = existing.get(cookie.name)
-        # If this client never changed the cookie since init, a newer value
-        # written by another process should not be overwritten with our stale copy.
-        if (
-            previous is not None
-            and current is not None
-            and previous.get(cookie.name) == cookie.value
-            and current["value"] != cookie.value
+        local_key = (cookie.name, domain, cookie.path or "/")
+        local_updated_ts = cookie_updated_at(cookies, local_key)
+        cache_updated = current.get("updated_at") if current is not None else None
+        cache_updated_ts = (
+            float(cache_updated)
+            if isinstance(cache_updated, (int, float)) and not isinstance(cache_updated, bool)
+            else 0.0
+        )
+        differs_from_cache = current is not None and (
+            current["value"] != cookie.value or current.get("expires") != cookie.expires
+        )
+        unchanged_since_previous = (
+            previous is not None and previous.get(cookie.name) == cookie.value
+        )
+        # A newer cache value written by another process wins over an older
+        # local snapshot, even when that snapshot differs from our seed values.
+        if differs_from_cache and (
+            (local_updated_ts > 0 and local_updated_ts <= cache_updated_ts)
+            or (unchanged_since_previous and local_updated_ts <= cache_updated_ts)
         ):
+            if cookie.name and not is_volatile_cookie_name(cookie.name):
+                rotated_names.add(cookie.name)
             continue
+        if differs_from_cache and not is_volatile_cookie_name(cookie.name):
+            rotated_names.add(cookie.name)
+        elif (
+            previous is not None
+            and previous.get(cookie.name) != cookie.value
+            and not is_volatile_cookie_name(cookie.name)
+        ):
+            # A value changed since this client seeded its snapshot (for example
+            # a response-rotated __Secure-1PSID persisted outside RotateCookies).
+            rotated_names.add(cookie.name)
+        if (
+            current is not None
+            and current["value"] == cookie.value
+            and current.get("expires") == cookie.expires
+        ):
+            updated_at = float(current.get("updated_at") or 0.0)
+        else:
+            updated_at = now
         merged[cookie.name] = {
             "name": cookie.name,
             "value": cookie.value,
             "domain": cookie.domain,
             "path": cookie.path,
             "expires": cookie.expires,
+            "updated_at": updated_at,
         }
 
-    if not merged:
+    if previous is not None:
+        for name in list(merged):
+            if name in previous and name not in present_names:
+                merged.pop(name, None)
+                rotated_names.discard(name)
+
+    if not merged and previous is None:
         return
     cookie_list = [merged[name] for name in sorted(merged)]
     cache_data: dict[str, Any] = {"cookies": cookie_list}
@@ -614,6 +785,8 @@ def _save_cookies_unlocked(
         cache_data["rotation_interval"] = rotation_interval
     if next_rotation_at is not None:
         cache_data["next_rotation_at"] = next_rotation_at
+    if rotated_cookie_names is not None or isinstance(existing_rotated_raw, list) or rotated_names:
+        cache_data["rotated_cookies"] = sorted(rotated_names)
     encoded = msgspec.json.encode(cache_data)
     _ensure_private_cache_dir(path.parent)
     atomic_write_bytes(path, encoded)

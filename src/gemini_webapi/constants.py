@@ -146,9 +146,13 @@ class GRPC(StrEnum):
 
 # Header sets are built here rather than inline in `Headers` so that every enum
 # member is a plain reference, keeping them recognizable as members to linters
+_GEMINI_ORIGIN = "https://gemini.google.com"
+_REFERER_ONLY_HEADERS = {
+    "Referer": f"{_GEMINI_ORIGIN}/",
+}
 _REFERER_HEADERS = {
-    "Origin": "https://gemini.google.com",
-    "Referer": "https://gemini.google.com/",
+    "Origin": _GEMINI_ORIGIN,
+    **_REFERER_ONLY_HEADERS,
 }
 _SAME_DOMAIN_HEADERS = {
     "X-Same-Domain": "1",
@@ -157,9 +161,14 @@ _GEMINI_HEADERS = {
     "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
     **_REFERER_HEADERS,
 }
+_USAGE_HEADERS = {
+    "Accept": "application/json",
+    "Sec-Fetch-Mode": "cors",
+    **_REFERER_ONLY_HEADERS,
+}
 _ROTATE_COOKIES_PAGE_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-    "Referer": "https://gemini.google.com/",
+    **_REFERER_ONLY_HEADERS,
     "Sec-Fetch-Dest": "iframe",
     "Sec-Fetch-Mode": "navigate",
     "Sec-Fetch-Site": "same-site",
@@ -180,8 +189,10 @@ _UPLOAD_HEADERS = {"X-Tenant-Id": "bard-storage"}
 
 class Headers(Enum):
     REFERER = _REFERER_HEADERS
+    REFERER_ONLY = _REFERER_ONLY_HEADERS
     SAME_DOMAIN = _SAME_DOMAIN_HEADERS
     GEMINI = _GEMINI_HEADERS
+    USAGE = _USAGE_HEADERS
     ROTATE_COOKIES_PAGE = _ROTATE_COOKIES_PAGE_HEADERS
     ROTATE_COOKIES = _ROTATE_COOKIES_HEADERS
     UPLOAD = _UPLOAD_HEADERS

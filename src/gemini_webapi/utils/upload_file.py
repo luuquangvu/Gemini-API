@@ -145,7 +145,6 @@ async def upload_file(
             **Headers.REFERER.value,
             **Headers.UPLOAD.value,
             "Push-ID": push_id,
-            "X-Goog-AuthUser": str(authuser),
         }
         if client_pctx:
             request_headers["X-Client-Pctx"] = client_pctx

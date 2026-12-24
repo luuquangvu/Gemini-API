@@ -32,6 +32,7 @@ _SKILL_UPLOAD_ALT_HOSTS = (
     "contribution-qw.usercontent.google.com",
     "contribution-rt.usercontent.google.com",
 )
+_SKILL_ARCHIVE_CONTENT_TYPE = "application/zip"
 
 
 def _skill_upload_url(upload_base_url: str | None, authuser: int = 0) -> str:
@@ -242,7 +243,6 @@ class SkillMixin:
     def _skill_upload_headers(self) -> dict[str, str]:
         headers = {
             **Headers.REFERER.value,
-            "X-Goog-AuthUser": str(self.authuser),
             "X-Tenant-Id": "agent_skills",
             "Push-ID": self.skill_push_id or self.push_id,
         }
@@ -258,10 +258,11 @@ class SkillMixin:
                 **self._skill_upload_headers(),
                 "X-Goog-Upload-Protocol": "resumable",
                 "X-Goog-Upload-Command": "start",
+                "X-Goog-Upload-Header-Content-Type": _SKILL_ARCHIVE_CONTENT_TYPE,
                 "X-Goog-Upload-Header-Content-Length": str(len(archive)),
-                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                # curl_cffi defaults bodyless POSTs to x-www-form-urlencoded; live sends none.
+                "Content-Type": None,
             },
-            data=f"File name: {filename}",
         )
         if start.status_code != 200:
             if start.status_code == 401:
@@ -284,7 +285,7 @@ class SkillMixin:
             _validated_skill_upload_url(upload_url),
             headers={
                 **self._skill_upload_headers(),
-                "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+                "Content-Type": _SKILL_ARCHIVE_CONTENT_TYPE,
                 "X-Goog-Upload-Command": "upload, finalize",
                 "X-Goog-Upload-Offset": "0",
             },

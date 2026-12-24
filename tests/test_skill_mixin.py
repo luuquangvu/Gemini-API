@@ -240,6 +240,8 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
         finalize_response.status_code = 200
         finalize_response.text = "/contrib_service/uploads/agent_skills/path"
         client = GeminiClient(authuser=2)
+        client.skill_push_id = "feeds/skill"
+        client.client_pctx = "pctx"
         session = MagicMock()
         session.post = AsyncMock(side_effect=[start_response, finalize_response])
         client.client = session
@@ -251,4 +253,47 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
             "https://contribution.usercontent.google.com/upload"
             "?upload_schema=agent_skills&authuser=2"
         )
-        assert first_call.kwargs["headers"]["X-Goog-AuthUser"] == "2"
+        first_headers = first_call.kwargs["headers"]
+        assert "X-Goog-AuthUser" not in first_headers
+        assert first_headers["X-Goog-Upload-Protocol"] == "resumable"
+        assert first_headers["X-Goog-Upload-Command"] == "start"
+        assert first_headers["X-Goog-Upload-Header-Content-Type"] == "application/zip"
+        assert first_headers["X-Goog-Upload-Header-Content-Length"] == "2"
+        assert first_headers["Content-Type"] is None
+        assert first_headers["X-Tenant-Id"] == "agent_skills"
+        assert first_headers["Push-ID"] == "feeds/skill"
+        assert first_headers["X-Client-Pctx"] == "pctx"
+        assert first_headers["Origin"] == "https://gemini.google.com"
+        assert first_headers["Referer"] == "https://gemini.google.com/"
+        assert first_call.kwargs.get("data") is None
+
+        finalize_call = session.post.await_args_list[1]
+        finalize_headers = finalize_call.kwargs["headers"]
+        assert finalize_headers["Content-Type"] == "application/zip"
+        assert finalize_headers["X-Goog-Upload-Command"] == "upload, finalize"
+        assert finalize_headers["X-Goog-Upload-Offset"] == "0"
+        assert "X-Goog-AuthUser" not in finalize_headers
+        assert finalize_call.kwargs["data"] == b"PK"
+
+    async def test_upload_skill_archive_default_authuser_omits_query(self):
+        start_response = MagicMock(spec=Response)
+        start_response.status_code = 200
+        start_response.headers = {
+            "x-goog-upload-url": "https://contribution.usercontent.google.com/upload/next"
+        }
+        finalize_response = MagicMock(spec=Response)
+        finalize_response.status_code = 200
+        finalize_response.text = "/contrib_service/uploads/agent_skills/path"
+        client = GeminiClient()
+        client.skill_push_id = "feeds/skill"
+        client.client_pctx = "pctx"
+        session = MagicMock()
+        session.post = AsyncMock(side_effect=[start_response, finalize_response])
+        client.client = session
+
+        await client._upload_skill_archive("my-skill.zip", b"PK")
+
+        first_call = session.post.await_args_list[0]
+        assert first_call.args[0] == (
+            "https://contribution.usercontent.google.com/upload?upload_schema=agent_skills"
+        )

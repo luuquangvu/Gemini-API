@@ -887,7 +887,11 @@ class TestLiveUsageInfo(unittest.IsolatedAsyncioTestCase):
         graphql_call = next(
             call for call in session.get.await_args_list if call.args[0] == graphql_url
         )
-        assert graphql_call.kwargs["headers"]["X-Goog-AuthUser"] == "2"
+        assert "X-Goog-AuthUser" not in graphql_call.kwargs["headers"]
+        assert "Origin" not in graphql_call.kwargs["headers"]
+        assert graphql_call.kwargs["headers"]["Accept"] == "application/json"
+        assert graphql_call.kwargs["headers"]["Sec-Fetch-Mode"] == "cors"
+        assert graphql_call.kwargs["headers"]["Referer"] == "https://gemini.google.com/"
 
     async def test_fetch_usage_info_ignores_untrusted_asset_urls(self):
         client = GeminiClient()
@@ -996,6 +1000,94 @@ class TestProcessSessionAuth(unittest.TestCase):
         )
 
         assert session._authorization() == ""
+
+    def test_process_session_url_scopes_authuser_query(self):
+        client = MagicMock(spec=AsyncSession)
+        client.cookies = Cookies()
+        base = "https://geminiweb-pa.clients6.google.com"
+
+        default_session = ProcessSessionClient(
+            client,
+            language="en",
+            build_label="build",
+            server_token="server-token",
+            api_key="api-key",
+            process_session_base_url=base,
+        )
+        assert default_session.process_session_url == f"{base}/v1/processSession"
+        assert "X-Goog-AuthUser:0" in default_session._http_headers({})
+
+        scoped_session = ProcessSessionClient(
+            client,
+            language="en",
+            build_label="build",
+            server_token="server-token",
+            api_key="api-key",
+            authuser=2,
+            process_session_base_url=base,
+        )
+        assert scoped_session.process_session_url == f"{base}/v1/processSession?authuser=2"
+        assert "X-Goog-AuthUser:2" in scoped_session._http_headers({})
+
+    def test_all_process_session_requests_scope_authuser_query(self):
+        async def run() -> list[str | None]:
+            client = MagicMock(spec=AsyncSession)
+            client.cookies = Cookies()
+            session = ProcessSessionClient(
+                client,
+                language="en",
+                build_label="build",
+                server_token="server-token",
+                api_key="api-key",
+                authuser=2,
+                process_session_base_url="https://geminiweb-pa.clients6.google.com",
+            )
+            bind = MagicMock()
+            bind.status_code = 200
+            bind.text = '51\n[[0,["c","SID-123","",8,15,30000]]]\n'
+            bind.headers = {"x-http-session-id": "gsession-123"}
+            client.post = AsyncMock(return_value=bind)
+            model = AvailableModel(
+                model_id="cf41b0e0dd7d53e5",
+                model_name="gemini-hydrogen",
+                display_name="Hydrogen",
+                description="",
+                capacity=1,
+                model_number=6,
+            )
+
+            await session.connect(model)
+            post_call = client.post.await_args
+            assert post_call is not None
+            urls = [post_call.args[0]]
+
+            frame_response = MagicMock()
+            frame_response.status_code = 200
+            frame_response.text = ""
+            client.post = AsyncMock(return_value=frame_response)
+            await session._post_frames([b"x"], offset=0, aid=0)
+            post_call = client.post.await_args
+            assert post_call is not None
+            urls.append(post_call.args[0])
+
+            stream_context = MagicMock()
+            client.stream = MagicMock(return_value=stream_context)
+            await session.open_stream()
+            urls.append(client.stream.call_args.args[1])
+
+            await session.close()
+            post_call = client.post.await_args
+            assert post_call is not None
+            urls.append(post_call.args[0])
+            return urls
+
+        urls = asyncio.run(run())
+        assert urls == [
+            "https://geminiweb-pa.clients6.google.com/v1/processSession?authuser=2",
+            "https://geminiweb-pa.clients6.google.com/v1/processSession?authuser=2",
+            "https://geminiweb-pa.clients6.google.com/v1/processSession?authuser=2",
+            "https://geminiweb-pa.clients6.google.com/v1/processSession?authuser=2",
+        ]
 
     def test_http_auth_status_codes_raise_auth_error(self):
         for status_code in (401,):

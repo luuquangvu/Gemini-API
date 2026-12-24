@@ -27,7 +27,7 @@ from typing import Any
 import msgspec
 from curl_cffi.requests import AsyncSession, Response
 
-from gemini_webapi.constants import QUOTA_ERROR_CODES, ErrorCode
+from gemini_webapi.constants import QUOTA_ERROR_CODES, ErrorCode, Headers
 from gemini_webapi.exceptions import (
     APIError,
     AuthError,
@@ -48,6 +48,7 @@ from gemini_webapi.utils.model_header import (
 )
 from gemini_webapi.utils.parsing import extract_json_from_response
 from gemini_webapi.utils.protobuf import encode_message, get_path, get_string, parse_message
+from gemini_webapi.utils.urls import with_authuser_query
 
 _ORIGIN = "https://gemini.google.com"
 _PROCESS_SESSION_PATH = "/v1/processSession"
@@ -176,7 +177,8 @@ class ProcessSessionClient:
         """``processSession`` URL built from the init-page base URL config."""
         if not self.process_session_base_url:
             raise APIError("processSession base URL is unavailable; initialize the client first.")
-        return f"{self.process_session_base_url.rstrip('/')}{_PROCESS_SESSION_PATH}"
+        url = f"{self.process_session_base_url.rstrip('/')}{_PROCESS_SESSION_PATH}"
+        return with_authuser_query(url, self.authuser)
 
     def _cookie(self, name: str) -> str | None:
         return next(
@@ -221,8 +223,7 @@ class ProcessSessionClient:
 
     def _base_headers(self) -> dict[str, str]:
         return {
-            "Origin": _ORIGIN,
-            "Referer": f"{_ORIGIN}/",
+            **Headers.REFERER.value,
             "Accept": "*/*",
         }
 

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from curl_cffi.requests import AsyncSession, Cookies, Response
 from curl_cffi.requests.exceptions import HTTPError
+from curl_cffi.requests.exceptions import Timeout as CurlTimeout
 
 from gemini_webapi import GeminiClient
 from gemini_webapi.constants import (
@@ -616,6 +617,32 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
 
         assert sleeps == [0.0, 1200.0, 600.0, 600.0]
 
+    async def test_auto_refresh_retries_after_rotation_network_timeout(self):
+        client = GeminiClient()
+        client._running = True
+        client.client = MagicMock(spec=AsyncSession)
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        rotate = AsyncMock(
+            side_effect=[
+                CurlTimeout("rotation timed out"),
+                ("new-ts", 600.0),
+                AuthError("rejected"),
+            ]
+        )
+        with (
+            patch("gemini_webapi.client.asyncio.sleep", side_effect=fake_sleep),
+            patch("gemini_webapi.client.random.uniform", return_value=0.0),
+            patch("gemini_webapi.client.rotate_1psidts", rotate),
+        ):
+            await client.start_auto_refresh()
+
+        assert sleeps == [0.0, 1200.0, 600.0, 600.0]
+        assert rotate.await_count == 3
+
     async def test_batch_execute_auth_status_marks_unauthenticated(self):
         for status_code in (401,):
             client = GeminiClient()
@@ -653,7 +680,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         assert session.post.await_args.args[0] == Endpoint.BATCH_EXEC
         assert session.post.await_args.kwargs["params"]["source-path"] == "/app"
         headers = session.post.await_args.kwargs["headers"]
-        assert headers["X-Goog-AuthUser"] == "0"
+        assert "X-Goog-AuthUser" not in headers
         assert headers["x-goog-ext-73010989-jspb"] == "[]"
         header = json.loads(headers["x-goog-ext-525001261-jspb"])
         assert header[14] is None
@@ -679,7 +706,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             == "https://gemini.google.com/u/2/_/BardChatUi/data/batchexecute"
         )
         assert session.post.await_args.kwargs["params"]["source-path"] == "/u/2/usage"
-        assert session.post.await_args.kwargs["headers"]["X-Goog-AuthUser"] == "2"
+        assert "X-Goog-AuthUser" not in session.post.await_args.kwargs["headers"]
 
     async def test_batch_execute_forbidden_status_is_not_auth_error(self):
         client = GeminiClient()
@@ -1583,7 +1610,7 @@ class TestUploadAuth(unittest.IsolatedAsyncioTestCase):
         assert headers["X-Client-Pctx"] == "CgcSBWjK7pYx"
         assert headers["Push-ID"] == "feeds/test"
         assert headers["X-Tenant-Id"] == "bard-storage"
-        assert headers["X-Goog-AuthUser"] == "0"
+        assert "X-Goog-AuthUser" not in headers
         assert session.post.await_args.kwargs["url"] == Endpoint.UPLOAD
 
     async def test_upload_uses_init_upload_url(self):
@@ -1625,7 +1652,7 @@ class TestUploadAuth(unittest.IsolatedAsyncioTestCase):
             session.post.await_args.kwargs["url"]
             == "https://push.clients6.google.com/upload/?authuser=2"
         )
-        assert session.post.await_args.kwargs["headers"]["X-Goog-AuthUser"] == "2"
+        assert "X-Goog-AuthUser" not in session.post.await_args.kwargs["headers"]
 
     async def test_upload_authuser_preserves_existing_query(self):
         response = MagicMock(spec=Response)
@@ -1801,6 +1828,47 @@ class TestSidecarCookieSync(unittest.IsolatedAsyncioTestCase):
 
         assert changed is False
         assert sidcc.value == "newer"
+        save.assert_not_called()
+
+    async def test_sidecar_export_does_not_overwrite_cookie_added_after_baseline(self):
+        client = self._client_with_jar(("SIDCC", "old", ".google.com"))
+        baseline = client._google_cookie_baseline()
+        client.cookies.set("NID", "newer", domain=".google.com", secure=True)
+        provider = MagicMock()
+        provider.take_exported_cookies.return_value = [
+            {"name": "NID", "value": "stale-sidecar", "domain": ".google.com", "path": "/"}
+        ]
+
+        with patch("gemini_webapi.client.save_cookies") as save:
+            changed = await client._sync_sidecar_cookies(provider, baseline=baseline)
+
+        assert changed is False
+        assert extract_cookie_value(client.cookies, "NID") == "newer"
+        save.assert_not_called()
+
+    async def test_sidecar_export_does_not_overwrite_concurrent_expiry_change(self):
+        client = self._client_with_jar(("SIDCC", "old", ".google.com"))
+        baseline = client._google_cookie_baseline()
+        cookie = next(c for c in client.cookies.jar if c.name == "SIDCC")
+        new_expiry = int(time.time() + 7200)
+        cookie.expires = new_expiry
+        cookie.discard = False
+        provider = MagicMock()
+        provider.take_exported_cookies.return_value = [
+            {
+                "name": "SIDCC",
+                "value": "old",
+                "domain": ".google.com",
+                "path": "/",
+                "expires": time.time() + 1800,
+            }
+        ]
+
+        with patch("gemini_webapi.client.save_cookies") as save:
+            changed = await client._sync_sidecar_cookies(provider, baseline=baseline)
+
+        assert changed is False
+        assert cookie.expires == new_expiry
         save.assert_not_called()
 
     async def test_sidecar_export_updates_duplicate_name_across_domains(self):
