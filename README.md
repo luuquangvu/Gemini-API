@@ -33,7 +33,7 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
 - **Persistent Cookies** - Automatically refreshes cookies in background. Optimized for always-on services.
 - **Image Generation** - Natively supports generating, editing, and saving full-size images with natural language.
 - **Video & Audio Generation** - Supports generating videos and audio/music content natively.
-- **Live Media Tools** - Single-select image, video, music, Canvas, and Google Search tools with live option controls and Canvas artifacts.
+- **Live Media Tools** - Single-select image, video, music, Canvas, Google Search, Deep Research, and Guided Learning tools with live option controls and Canvas artifacts.
 - **Deep Research** - Full deep research workflow with plan creation, status polling, and result retrieval.
 - **Skills** - Supports managing Gemini's live managed Skills (the replacement for Gems) and mentioning them in chat turns.
 - **Temporary Chats** - Temporary chats and per-turn temporary mode are not saved in Gemini history.
@@ -228,18 +228,21 @@ asyncio.run(main())
 
 Pass `tool` to `generate_content`, `generate_content_stream`, `ChatSession.send_message`, or `ChatSession.send_message_stream`. Tool selection is **single-select**: selecting more than one tool raises an error. Each option group is single-select too, so passing more than one value for an option raises an error.
 
-Available tools: `"image"`, `"video"`, `"music"`, `"canvas"`, `"search"`, and `"deep_research"`. Deep Research uses the unified `tool="deep_research"` mode; `client.deep_research()` and its plan/start helpers run that mode automatically.
+Available tools: `"image"`, `"video"`, `"music"`, `"canvas"`, `"search"`, `"deep_research"`, and `"guided_learning"`. Deep Research uses the unified `tool="deep_research"` mode; `client.deep_research()` and its plan/start helpers run that mode automatically. Guided Learning is the web UI's Guided Learning / Study mode (menu labels vary by UI language).
 
-| Tool            | Options         | Live values (default first)                                                                                                                                                                                                                                                                                        |
-| --------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `image`         | `image_options` | `aspect_ratio`: `"1:1"`, `"9:16"`, `"3:4"`, `"4:3"`, `"16:9"`; `format`: `"image"`, `"gif"`                                                                                                                                                                                                                        |
-| `video`         | `video_options` | `aspect_ratio`: `"16:9"`, `"9:16"`; `format`: `"video"`, `"gif"`                                                                                                                                                                                                                                                   |
-| `music`         | `music_options` | `duration`: `"short"`, `"standard"`; `vocals`: `"custom"`, `"lyrics"`, `"instrumental"`; `genre`: `"pop"`, `"hip_hop"`, `"rock"`, `"kpop"`, `"latin"`, `"electronic"`, `"rnb"`, `"country"`, `"afrobeat"`, `"reggae"`, `"jazz_blues"`, `"classical"`, `"folk"`, `"lofi"`, `"acoustic"`, `"cinematic"`, `"ambient"` |
-| `canvas`        | none            | no options                                                                                                                                                                                                                                                                                                         |
-| `search`        | none            | no options                                                                                                                                                                                                                                                                                                         |
-| `deep_research` | none            | use `client.deep_research()` for the full workflow, or `tool="deep_research"` for the first planning turn                                                                                                                                                                                                          |
+| Tool              | Options         | Live values (default first)                                                                                                                                                                                                                                                                                        |
+| ----------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `image`           | `image_options` | `aspect_ratio`: `"1:1"`, `"9:16"`, `"3:4"`, `"4:3"`, `"16:9"`; `format`: `"image"`, `"gif"`                                                                                                                                                                                                                        |
+| `video`           | `video_options` | `aspect_ratio`: `"16:9"`, `"9:16"`; `format`: `"video"`, `"gif"`                                                                                                                                                                                                                                                   |
+| `music`           | `music_options` | `duration`: `"short"`, `"standard"`; `vocals`: `"custom"`, `"lyrics"`, `"instrumental"`; `genre`: `"pop"`, `"hip_hop"`, `"rock"`, `"kpop"`, `"latin"`, `"electronic"`, `"rnb"`, `"country"`, `"afrobeat"`, `"reggae"`, `"jazz_blues"`, `"classical"`, `"folk"`, `"lofi"`, `"acoustic"`, `"cinematic"`, `"ambient"` |
+| `canvas`          | none            | no options                                                                                                                                                                                                                                                                                                         |
+| `search`          | none            | no options                                                                                                                                                                                                                                                                                                         |
+| `deep_research`   | none            | use `client.deep_research()` for the full workflow, or `tool="deep_research"` for the first planning turn                                                                                                                                                                                                          |
+| `guided_learning` | none            | no options                                                                                                                                                                                                                                                                                                         |
 
 Omitting an option lets the live web defaults apply: image sends no option fields, video uses landscape `16:9` + normal video format, and music sends no option fields. Options can be passed as dictionaries or the exported `ImageOptions`, `VideoOptions`, and `MusicOptions` models.
+
+Replies across regular and Guided Learning chats can include follow-up suggestion cards or elicitation choices from the web UI. These are exposed on `response.follow_ups` as `FollowUpSuggestion` objects (`label`, `query`, `query_intent`, `kind`, `group_message`), and their markup is removed from `response.text`. Pass a suggestion back with `follow_up=` on `generate_content`, `generate_content_stream`, `ChatSession.send_message`, or `ChatSession.send_message_stream` to continue the conversation as if the card was clicked in the web UI. Elicitation groups use `kind="elicitation"`; `group_message` is only the prompt shown above the choices.
 
 ```python
 from gemini_webapi.types import MusicDuration, MusicGenre, MusicVocals
@@ -287,6 +290,23 @@ async def main():
         tool="search",
     )
     print(search.text)
+
+    # Guided Learning returns a "Study" mode reply; regular replies may also
+    # include follow-up suggestions exposed on response.follow_ups
+    study = await client.generate_content(
+        "Explain the Pythagorean theorem step by step.",
+        tool="guided_learning",
+    )
+    print(study.text)
+    if study.follow_ups:
+        suggestion = study.follow_ups[0]
+        print(suggestion.label, suggestion.query_intent)
+        quiz = await client.generate_content(
+            suggestion.query,
+            tool="guided_learning",
+            follow_up=suggestion,
+        )
+        print(quiz.text)
 
 
 asyncio.run(main())

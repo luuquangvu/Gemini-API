@@ -298,6 +298,7 @@ class ChatMixin:
                             generated_media,
                             citations,
                             canvas_artifacts,
+                            follow_ups,
                             task_progress,
                         ) = self._parse_candidate(candidate_data, cid, rid, rcid)
                         _enrich_generated_images(generated_images, conv_turn)
@@ -327,6 +328,7 @@ class ChatMixin:
                                 generated_media=generated_media,
                                 canvas_artifacts=canvas_artifacts,
                                 citations=citations,
+                                follow_ups=follow_ups,
                                 deep_research_plan=plan,
                                 deep_research_document=document,
                                 task_progress=task_progress,

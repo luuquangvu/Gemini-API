@@ -9,6 +9,7 @@ companion menu:
 * ``canvas`` (mode 2)
 * ``search`` (mode 13)
 * ``deep_research`` (mode 1)
+* ``guided_learning`` (mode 24)
 
 Image/video/music expose single-select companion options.  The models here
 validate those single-select rules before the request is built.
@@ -32,6 +33,7 @@ class MediaTool(StrEnum):
     CANVAS = "canvas"
     SEARCH = "search"
     DEEP_RESEARCH = "deep_research"
+    GUIDED_LEARNING = "guided_learning"
 
 
 class ImageAspectRatio(StrEnum):

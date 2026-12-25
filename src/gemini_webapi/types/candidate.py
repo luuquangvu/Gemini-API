@@ -5,6 +5,7 @@ from pydantic import BaseModel, field_validator
 
 from .artifact import CanvasArtifact
 from .citation import Citation
+from .followup import FollowUpSuggestion
 from .image import GeneratedImage, Image, WebImage
 from .research import DeepResearchDocument, DeepResearchPlan
 from .task import TaskProgress
@@ -36,6 +37,8 @@ class Candidate(BaseModel):
         Research plan proposed by a deep research turn, if any.
     deep_research_document: `DeepResearchDocument`, optional
         Inline report document attached by a deep research turn, if any.
+    follow_ups: `list[FollowUpSuggestion]`, optional
+        Follow-up and elicitation suggestions parsed from the reply, if any.
 
     """
 
@@ -50,6 +53,7 @@ class Candidate(BaseModel):
     generated_media: list[GeneratedMedia] = []
     canvas_artifacts: list[CanvasArtifact] = []
     citations: list[Citation] = []
+    follow_ups: list[FollowUpSuggestion] = []
     deep_research_plan: DeepResearchPlan | None = None
     deep_research_document: DeepResearchDocument | None = None
     task_progress: TaskProgress | None = None

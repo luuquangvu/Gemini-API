@@ -7,6 +7,7 @@ from .grpc import RPCData
 from .image import Image, WebImage, GeneratedImage, GeneratedGif
 from .video import Video, GeneratedVideo, GeneratedMedia
 from .artifact import CanvasArtifact
+from .followup import FollowUpSuggestion
 from .modeloutput import ModelOutput
 from .availablemodel import AvailableModel
 from .thinking import ThinkingLevel

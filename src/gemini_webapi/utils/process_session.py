@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import random
 import secrets
@@ -40,7 +41,7 @@ from gemini_webapi.types.availablemodel import AvailableModel
 from gemini_webapi.types.media import MediaTool
 from gemini_webapi.types.thinking import thinking_level_field
 from gemini_webapi.utils.logger import logger
-from gemini_webapi.utils.media_tools import ResolvedMediaSelection
+from gemini_webapi.utils.media_tools import ResolvedFollowUp, ResolvedMediaSelection
 from gemini_webapi.utils.model_header import (
     CLIENT_CAPABILITIES,
     ModelHeaderContext,
@@ -308,7 +309,14 @@ class ProcessSessionClient:
         if aid is not None and aid > self._last_aid:
             self._last_aid = aid
 
-    async def _post_frames(self, frames: list[bytes], *, offset: int, aid: int) -> None:
+    async def _post_frames(
+        self,
+        frames: list[bytes],
+        *,
+        offset: int,
+        aid: int,
+        timeout: float | None = None,
+    ) -> None:
         if not self.sid or not self.gsessionid:
             raise APIError("processSession is not connected")
 
@@ -324,6 +332,9 @@ class ProcessSessionClient:
         data = {"count": str(len(frames)), "ofs": str(offset)}
         for index, frame in enumerate(frames):
             data[f"req{index}___data__"] = base64.b64encode(frame).decode("ascii")
+        request_kwargs: dict[str, Any] = {}
+        if timeout is not None:
+            request_kwargs["timeout"] = timeout
         response = await self.client.post(
             self.process_session_url,
             params=params,
@@ -332,6 +343,7 @@ class ProcessSessionClient:
                 "Content-Type": "application/x-www-form-urlencoded",
             },
             data=data,
+            **request_kwargs,
         )
         _raise_for_status(response, f"frame {offset} failed")
         if self.verbose:
@@ -340,8 +352,15 @@ class ProcessSessionClient:
                 f"(AID={aid}, ofs={offset}, count={len(frames)})"
             )
 
-    async def _post_frame(self, *, offset: int, aid: int, payload: bytes) -> None:
-        await self._post_frames([payload], offset=offset, aid=aid)
+    async def _post_frame(
+        self,
+        *,
+        offset: int,
+        aid: int,
+        payload: bytes,
+        timeout: float | None = None,
+    ) -> None:
+        await self._post_frames([payload], offset=offset, aid=aid, timeout=timeout)
 
     def _context_payload(
         self,
@@ -355,6 +374,7 @@ class ProcessSessionClient:
         attachments: list[dict[str, str]] | None = None,
         prompt: str = "",
         media_selection: ResolvedMediaSelection | None = None,
+        follow_up: ResolvedFollowUp | None = None,
         botguard_response: str | None = None,
         botguard_salt: str | None = None,
         edit: bool = False,
@@ -367,7 +387,9 @@ class ProcessSessionClient:
         cid = str(chat_metadata[0] or "") if chat_metadata else ""
 
         is_deep_research = bool(media_selection and media_selection.tool == MediaTool.DEEP_RESEARCH)
-        prompt_in_meta = bool((media_selection and media_selection.prompt_in_meta) or edit)
+        prompt_in_meta = bool(
+            (media_selection and media_selection.prompt_in_meta) or edit or follow_up
+        )
 
         app_info = {
             1: 1,
@@ -399,11 +421,15 @@ class ProcessSessionClient:
             54: 0,
             60: request_id,
             62: b"",
-            69: 1,
+            69: 1,  # Theme: 1 = light, 2 = dark.
             92: 1 if self.auto_model_selection_enabled else 0,
             97: 0,
             99: 1,
         }
+        if follow_up is not None:
+            conversation[61] = follow_up.card_type
+            if follow_up.message_fields is not None:
+                conversation[85] = follow_up.message_fields
         self._apply_conversation_features(
             conversation,
             model,
@@ -601,6 +627,7 @@ class ProcessSessionClient:
         attachments: list[dict[str, str]] | None = None,
         prompt: str = "",
         media_selection: ResolvedMediaSelection | None = None,
+        follow_up: ResolvedFollowUp | None = None,
         botguard_response: str | None = None,
         botguard_salt: str | None = None,
         edit: bool = False,
@@ -613,7 +640,7 @@ class ProcessSessionClient:
 
         When ``prompt_payload`` is supplied, the web frontend coalesces the
         context and prompt frames into one ``count=2&ofs=0`` POST (used for
-        edit-prompt, task creation, and prompt-in-meta media turns).
+        edit-prompt, task creation, prompt-in-meta media, and follow-up turns).
         """
         context = self._context_payload(
             model,
@@ -625,6 +652,7 @@ class ProcessSessionClient:
             attachments=attachments,
             prompt=prompt,
             media_selection=media_selection,
+            follow_up=follow_up,
             botguard_response=botguard_response,
             botguard_salt=botguard_salt,
             edit=edit,
@@ -649,7 +677,12 @@ class ProcessSessionClient:
     async def send_end(self) -> None:
         if self._end_sent:
             return
-        await self._post_frame(offset=2, aid=self._last_aid, payload=self._end_payload())
+        await self._post_frame(
+            offset=2,
+            aid=self._last_aid,
+            payload=self._end_payload(),
+            timeout=10,
+        )
         self._end_sent = True
 
     async def close(self) -> None:
@@ -681,6 +714,15 @@ class ProcessSessionClient:
             self.sid = None
             self.gsessionid = None
 
+    @contextlib.asynccontextmanager
+    async def _managed_stream_context(self, stream_context: Any) -> AsyncGenerator[Any, None]:
+        try:
+            async with stream_context as response:
+                yield response
+        finally:
+            # Terminate before closing the long-poll response.
+            await self.close()
+
     @staticmethod
     def _stream_timeout(
         *,
@@ -709,77 +751,82 @@ class ProcessSessionClient:
     ) -> AsyncGenerator[ProcessSessionEvent, None]:
         """Open the long-poll response, send the prompt, then yield decoded events."""
         stream_context = await self.open_stream()
-        async with stream_context as response:
-            _raise_for_status(response, "stream failed")
-            if prompt_payload is not None:
-                await self._post_frame(offset=1, aid=self._last_aid, payload=prompt_payload)
+        try:
+            async with self._managed_stream_context(stream_context) as response:
+                _raise_for_status(response, "stream failed")
+                if prompt_payload is not None:
+                    await self._post_frame(offset=1, aid=self._last_aid, payload=prompt_payload)
 
-            parser = WebChannelFrameParser()
-            chunk_iterator = response.aiter_content().__aiter__()
-            first = True
-            done_seen = False
-            last_seq = -1
-            last_progress = time.monotonic()
-            while True:
-                timeout = self._stream_timeout(
-                    first=first,
-                    done_seen=done_seen,
-                    first_frame_timeout=first_frame_timeout,
-                    idle_timeout=idle_timeout,
-                    last_progress=last_progress,
-                )
-                try:
-                    chunk = await asyncio.wait_for(chunk_iterator.__anext__(), timeout=timeout)
-                except StopAsyncIteration:
-                    await self._finish_stream()
-                    break
-                except TimeoutError:
-                    if self.verbose:
-                        logger.debug(
-                            f"processSession stream idle for {timeout:.1f}s; stopping read loop."
-                        )
-                    await self._finish_stream()
-                    if not done_seen:
-                        raise APIError(
-                            f"processSession stream timed out after {timeout:.1f}s "
-                            "before the turn completed.",
-                            retryable=True,
-                        ) from None
-                    break
-
-                first = False
-                data = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
-                if self.verbose:
-                    logger.debug(f"processSession raw chunk: {len(data)} bytes")
-                    logger.debug(f"processSession raw chunk text: {data[:120]!r}")
-                frames = parser.feed(data)
-                if self.verbose:
-                    logger.debug(f"processSession parsed frames: {len(frames)}")
-                for frame in frames:
-                    _raise_if_error(frame)
-                    if _frame_closes(frame):
+                parser = WebChannelFrameParser()
+                chunk_iterator = response.aiter_content().__aiter__()
+                first = True
+                done_seen = False
+                last_seq = -1
+                last_progress = time.monotonic()
+                while True:
+                    timeout = self._stream_timeout(
+                        first=first,
+                        done_seen=done_seen,
+                        first_frame_timeout=first_frame_timeout,
+                        idle_timeout=idle_timeout,
+                        last_progress=last_progress,
+                    )
+                    try:
+                        chunk = await asyncio.wait_for(chunk_iterator.__anext__(), timeout=timeout)
+                    except StopAsyncIteration:
                         await self._finish_stream()
-                        return
-                    self._update_last_aid(frame)
-                    event = _decode_frame(frame)
-                    if event is None or event.seq <= last_seq:
-                        # Handshake/noop/keepalive frames must not extend the
-                        # idle window; otherwise 30s server noops keep the
-                        # stream open forever. They still advance ``AID``.
-                        continue
-                    last_seq = event.seq
-                    last_progress = time.monotonic()
+                        break
+                    except TimeoutError:
+                        if self.verbose:
+                            logger.debug(
+                                f"processSession stream idle for {timeout:.1f}s; "
+                                "stopping read loop."
+                            )
+                        await self._finish_stream()
+                        if not done_seen:
+                            raise APIError(
+                                f"processSession stream timed out after {timeout:.1f}s "
+                                "before the turn completed.",
+                                retryable=True,
+                            ) from None
+                        break
+
+                    first = False
+                    data = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
                     if self.verbose:
-                        logger.debug(
-                            f"processSession frame seq={event.seq} "
-                            f"text={len(event.text)} cid={event.cid} "
-                            f"rid={event.rid} rcid={event.rcid} done={event.done}"
-                        )
-                    yield event
-                    if event.done:
-                        done_seen = True
-                    if done_seen and await self._complete_turn_if_ready(event):
-                        return
+                        logger.debug(f"processSession raw chunk: {len(data)} bytes")
+                        logger.debug(f"processSession raw chunk text: {data[:120]!r}")
+                    frames = parser.feed(data)
+                    if self.verbose:
+                        logger.debug(f"processSession parsed frames: {len(frames)}")
+                    for frame in frames:
+                        _raise_if_error(frame)
+                        if _frame_closes(frame):
+                            await self._finish_stream()
+                            return
+                        self._update_last_aid(frame)
+                        event = _decode_frame(frame)
+                        if event is None or event.seq <= last_seq:
+                            # Handshake/noop/keepalive frames must not extend the
+                            # idle window; otherwise 30s server noops keep the
+                            # stream open forever. They still advance ``AID``.
+                            continue
+                        last_seq = event.seq
+                        last_progress = time.monotonic()
+                        if self.verbose:
+                            logger.debug(
+                                f"processSession frame seq={event.seq} "
+                                f"text={len(event.text)} cid={event.cid} "
+                                f"rid={event.rid} rcid={event.rcid} done={event.done}"
+                            )
+                        yield event
+                        if event.done:
+                            done_seen = True
+                        if done_seen and await self._complete_turn_if_ready(event):
+                            return
+        finally:
+            # Close WebChannel on early exit/cancel.
+            await self.close()
 
     async def _complete_turn_if_ready(self, event: ProcessSessionEvent) -> bool:
         """Send the end frame after done+token, then terminate like the web UI."""

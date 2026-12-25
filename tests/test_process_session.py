@@ -19,8 +19,9 @@ from gemini_webapi.exceptions import (
     UsageLimitExceededError,
 )
 from gemini_webapi.types.availablemodel import AvailableModel
+from gemini_webapi.types.followup import FollowUpSuggestion
 from gemini_webapi.types.thinking import ThinkingLevel, thinking_level_field
-from gemini_webapi.utils.media_tools import resolve_media_selection
+from gemini_webapi.utils.media_tools import resolve_follow_up, resolve_media_selection
 from gemini_webapi.utils.model_header import (
     CLIENT_CAPABILITIES,
     ModelHeaderContext,
@@ -1237,7 +1238,45 @@ class TestProcessSessionStreamTimeouts(unittest.IsolatedAsyncioTestCase):
         calls = session.client.post.await_args_list
         assert len(calls) == 2
         assert calls[0].kwargs["data"]["ofs"] == "2"
+        assert calls[0].kwargs["timeout"] == 10
         assert calls[1].kwargs["params"]["TYPE"] == "terminate"
+
+    async def test_stream_closes_webchannel_when_consumer_stops_early(self):
+        client = MagicMock(spec=AsyncSession)
+        client.cookies = Cookies()
+        response = MagicMock()
+        response.status_code = 200
+        response.text = "8\n[0,0,7]\n"
+        post_mock = AsyncMock(return_value=response)
+        client.post = post_mock
+        session = ProcessSessionClient(
+            client,
+            language="en",
+            build_label="build",
+            server_token="server-token",
+            api_key="api-key",
+            process_session_base_url="https://geminiweb-pa.clients6.google.com",
+        )
+        session.sid = "SID"
+        session.gsessionid = "gsession"
+        session._closed = False
+        done_payload = encode_message(
+            {2: {7: {1: {4: {4: {5: {1: "rc_1", 2: {1: "4"}, 9: {1: 2}}}}}}}}
+        )
+        frame = json.dumps([[10, [base64.b64encode(done_payload).decode()]]]).encode()
+        chunk = f"{len(frame)}\n".encode() + frame
+        session.open_stream = AsyncMock(
+            return_value=_FakeStreamContext(_FakeStreamResponse([chunk]))
+        )
+
+        agen = session.stream()
+        event = await agen.__anext__()
+        assert event.seq == 10
+        await agen.aclose()
+
+        assert session._closed is True
+        assert post_mock.await_args is not None
+        assert post_mock.await_args.kwargs["params"]["TYPE"] == "terminate"
 
     async def test_end_frame_auth_error_is_not_swallowed(self):
         client = MagicMock(spec=AsyncSession)
@@ -1934,6 +1973,113 @@ class TestLivePayloadParity(unittest.TestCase):
         assert kwargs["data"]["ofs"] == "0"
         context = parse_message(base64.b64decode(kwargs["data"]["req0___data__"]))
         assert get_path(context, [1, 8, 5, 1])[73] == 2
+        assert base64.b64decode(kwargs["data"]["req1___data__"]) == prompt_payload
+
+    def test_guided_learning_follow_up_context_matches_captured_fields(self):
+        session = self._session()
+        suggestion = FollowUpSuggestion(
+            label="Quick quiz",
+            query="Make a 3-question quiz",
+            query_intent="CANVAS_QUIZ",
+        )
+        message = parse_message(
+            session._context_payload(
+                self._model(),
+                ["c_abc", "r_def", "rc_ghi"],
+                False,
+                None,
+                prompt=suggestion.query,
+                media_selection=resolve_media_selection("guided_learning"),
+                follow_up=resolve_follow_up(suggestion),
+                turn_index=1,
+            )
+        )
+        conversation = get_path(message, [1, 8, 5, 1])
+        assert get_path(message, [1, 1, 5])[3] == b"\x06"
+        assert conversation[50] == 24
+        assert conversation[61] == 13
+        assert get_string(conversation, [85, 1]) == "CANVAS_QUIZ"
+        assert get_string(conversation, [85, 2]) == "Quick quiz"
+        assert get_string(conversation, [1, 1]) == suggestion.query
+        assert get_string(conversation, [72, 1]) == "c_abc"
+        assert 56 not in conversation
+
+    def test_follow_up_card_without_intent_omits_field_85(self):
+        session = self._session()
+        suggestion = FollowUpSuggestion(label="Yes", query="Tell me more")
+        message = parse_message(
+            session._context_payload(
+                self._model(),
+                ["c_abc", "r_def", "rc_ghi"],
+                False,
+                None,
+                prompt=suggestion.query,
+                follow_up=resolve_follow_up(suggestion),
+                turn_index=1,
+            )
+        )
+        conversation = get_path(message, [1, 8, 5, 1])
+        assert conversation[61] == 13
+        assert 85 not in conversation
+        assert get_string(conversation, [1, 1]) == suggestion.query
+
+    def test_elicitation_follow_up_context_matches_captured_fields(self):
+        session = self._session()
+        suggestion = FollowUpSuggestion(
+            label="Compare A and B",
+            query="Compare A and B in detail.",
+            kind="elicitation",
+            group_message="Want to go deeper?",
+        )
+        message = parse_message(
+            session._context_payload(
+                self._model(),
+                ["c_abc", "r_def", "rc_ghi"],
+                False,
+                None,
+                prompt=suggestion.query,
+                follow_up=resolve_follow_up(suggestion),
+                turn_index=1,
+            )
+        )
+        conversation = get_path(message, [1, 8, 5, 1])
+        assert conversation[61] == 12
+        assert parse_message(conversation[85])[1] == b""
+        assert get_string(conversation, [85, 2]) == "Compare A and B"
+        assert get_string(conversation, [1, 1]) == suggestion.query
+        assert 3 not in get_path(message, [1, 1, 5])
+
+    def test_send_context_coalesces_prompt_frames_for_follow_up(self):
+        session = self._session()
+        session.sid = "SID"
+        session.gsessionid = "gsession"
+        session._closed = False
+        response = MagicMock()
+        response.status_code = 200
+        response.text = "8\n[0,0,7]\n"
+        session.client.post = AsyncMock(return_value=response)
+        suggestion = FollowUpSuggestion(label="Yes", query="Tell me more")
+        prompt_payload = session.prompt_payload(suggestion.query)
+
+        asyncio.run(
+            session.send_context(
+                self._model(),
+                ["c_abc", "r_def", "rc_ghi"],
+                prompt=suggestion.query,
+                follow_up=resolve_follow_up(suggestion),
+                prompt_payload=prompt_payload,
+            )
+        )
+
+        assert session.client.post.await_args is not None
+        kwargs = session.client.post.await_args.kwargs
+        assert kwargs["data"]["count"] == "2"
+        assert kwargs["data"]["ofs"] == "0"
+        context = parse_message(base64.b64decode(kwargs["data"]["req0___data__"]))
+        conversation = get_path(context, [1, 8, 5, 1])
+        assert conversation[61] == 13
+        assert 85 not in conversation
+        assert get_string(conversation, [1, 1]) == suggestion.query
         assert base64.b64decode(kwargs["data"]["req1___data__"]) == prompt_payload
 
 

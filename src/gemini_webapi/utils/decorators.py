@@ -302,8 +302,12 @@ def running(retry: int = 0) -> Callable:
                 # init() holds the client's lock while it runs its first RPCs. Retrying one of
                 # them here would call init() again and wait on that lock forever (#381).
                 if getattr(client, "_initializing", False):
-                    async for item in func(client, *args, **kwargs):
-                        yield item
+                    stream = func(client, *args, **kwargs)
+                    try:
+                        async for item in stream:
+                            yield item
+                    finally:
+                        await stream.aclose()
                     return
 
                 for attempt in range(retry + 1):
@@ -316,9 +320,13 @@ def running(retry: int = 0) -> Callable:
                                 f"Invalid function call: GeminiClient.{func.__name__}. Client initialization failed."
                             )
 
-                        async for item in func(client, *args, **kwargs):
-                            has_yielded = True
-                            yield item
+                        stream = func(client, *args, **kwargs)
+                        try:
+                            async for item in stream:
+                                has_yielded = True
+                                yield item
+                        finally:
+                            await stream.aclose()
                         return
                     except (APIError, CurlConnectionError, CurlError, OSError) as exc:
                         if not has_yielded and attempt < retry and _is_running_retryable(exc):

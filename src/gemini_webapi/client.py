@@ -54,6 +54,7 @@ from .types import (
     Citation,
     DeepResearchDocument,
     DeepResearchPlan,
+    FollowUpSuggestion,
     GeneratedGif,
     GeneratedImage,
     GeneratedMedia,
@@ -104,8 +105,11 @@ from .utils.cookie_store import (
     wait_shared_cache_persist,
 )
 from .utils.media_tools import (
+    ResolvedFollowUp,
     ResolvedMediaSelection,
     extract_canvas_artifacts,
+    parse_follow_ups,
+    resolve_follow_up,
     resolve_media_selection,
 )
 from .utils.model_header import (
@@ -1938,6 +1942,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         req_file_data: list[Any] | None = None,
         skill_ids: list[str] | None = None,
         media_selection: ResolvedMediaSelection | None = None,
+        follow_up: ResolvedFollowUp | None = None,
         edit_prompt: bool = False,
         task_mode: bool = False,
         edit_parent_rid: str = "",
@@ -1965,7 +1970,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         turn_index = chat._turn_index if isinstance(chat, ChatSession) else 0
         conversation_token = chat._process_token if isinstance(chat, ChatSession) else ""
         attachments = self._process_attachments(req_file_data)
-        prompt_in_meta = bool((media_selection and media_selection.prompt_in_meta) or edit_prompt)
+        prompt_in_meta = bool(
+            (media_selection and media_selection.prompt_in_meta) or edit_prompt or follow_up
+        )
         if edit_prompt and not cid:
             raise ValueError("edit_prompt requires a ChatSession with an existing chat id.")
 
@@ -1976,6 +1983,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 thinking_level=thinking_level,
                 temporary=temporary,
             )
+            event_stream: AsyncGenerator[Any, None] | None = None
             try:
                 async with self._lock:
                     cookie_header = self._cookie_header()
@@ -2014,6 +2022,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     attachments=attachments,
                     prompt=prompt,
                     media_selection=media_selection,
+                    follow_up=follow_up,
                     botguard_response=bg_response,
                     botguard_salt=bg_salt,
                     edit=edit_prompt,
@@ -2025,11 +2034,12 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 stream_task_events: list[dict[str, Any]] = []
                 stream_progress: TaskProgress | None = None
                 stream_progress_count = 0
-                async for event in process_session.stream(
+                event_stream = process_session.stream(
                     idle_timeout=min(self.timeout, self.watchdog_timeout),
                     first_frame_timeout=min(self.timeout, self.watchdog_timeout),
                     prompt_payload=None if prompt_in_meta else prompt_payload,
-                ):
+                )
+                async for event in event_stream:
                     if event.task_progress:
                         stream_task_events.extend(event.task_progress)
                     if event.done:
@@ -2059,6 +2069,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     candidate_data = event.candidate
                     deep_research_plan = None
                     deep_research_document = None
+                    strip_partial_tag = not event.done
                     if candidate_data:
                         candidate_rcid = get_nested_value(candidate_data, [0], "")
                         if isinstance(candidate_rcid, str) and candidate_rcid:
@@ -2072,10 +2083,21 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                             generated_media,
                             citations,
                             canvas_artifacts,
+                            follow_ups,
                             task_progress,
-                        ) = self._parse_candidate(candidate_data, cid, rid, rcid)
-                        if not text:
-                            text = event.text
+                        ) = self._parse_candidate(
+                            candidate_data,
+                            cid,
+                            rid,
+                            rcid,
+                            strip_partial_tag=strip_partial_tag,
+                        )
+                        text, follow_ups = self._merge_event_text(
+                            text,
+                            follow_ups,
+                            event.text,
+                            strip_partial_tag=strip_partial_tag,
+                        )
                         if plan_data := extract_deep_research_plan(
                             candidate_data, fallback_text=text
                         ):
@@ -2085,7 +2107,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         if doc_data := extract_deep_research_document(candidate_data):
                             deep_research_document = DeepResearchDocument(**doc_data)
                     else:
-                        text = event.text
+                        text, follow_ups = parse_follow_ups(
+                            event.text,
+                            strip_partial_tag=strip_partial_tag,
+                        )
                         thoughts = ""
                         web_images = []
                         generated_images = []
@@ -2121,6 +2146,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         or generated_videos
                         or generated_media
                         or canvas_artifacts
+                        or follow_ups
                         or deep_research_plan
                         or deep_research_document
                         or task_progress
@@ -2164,6 +2190,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                                 generated_media=generated_media,
                                 canvas_artifacts=canvas_artifacts,
                                 citations=citations,
+                                follow_ups=follow_ups,
                                 deep_research_plan=deep_research_plan,
                                 deep_research_document=deep_research_document,
                                 task_progress=task_progress,
@@ -2220,6 +2247,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                         chat._turn_index = turn_index + 1
                     chat._temporary = temporary
             finally:
+                if event_stream is not None:
+                    await event_stream.aclose()
                 await process_session.close()
 
     @staticmethod
@@ -2323,6 +2352,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         task_mode: bool = False,
         edit_parent_rid: str = "",
         edit_parent_rcid: str = "",
+        follow_up: FollowUpSuggestion | dict[str, Any] | None = None,
         **kwargs,
     ) -> ModelOutput:
         """Generates contents with prompt.
@@ -2349,7 +2379,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             `"low"`, the web UI's standard level.
         tool: `MediaTool | str`, optional
             One live tool to enable: `"image"`, `"video"`, `"music"`, `"canvas"`,
-            `"search"`, or `"deep_research"`. Selecting multiple tools raises an error.
+            `"search"`, `"deep_research"`, or `"guided_learning"`. Selecting multiple
+            tools raises an error.
         image_options: `ImageOptions | dict`, optional
             Single-select aspect ratio/format options for `tool="image"`.
         video_options: `VideoOptions | dict`, optional
@@ -2364,6 +2395,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             Parent model turn reply id for edit-prompt requests.
         edit_parent_rcid: `str`, optional
             Parent model turn reply candidate id for edit-prompt requests.
+        follow_up: `FollowUpSuggestion | dict`, optional
+            A follow-up or elicitation suggestion from ``response.follow_ups``.
+            Sends the card type and label/intent metadata used by the web UI.
         kwargs: `dict`, optional
             Additional arguments which will be passed to the post request.
             Refer to `curl_cffi.requests.AsyncSession.request` for more information.
@@ -2396,7 +2430,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             video_options=video_options,
             music_options=music_options,
         )
-        if any([files, media_selection, skill_ids]):
+        resolved_follow_up = resolve_follow_up(follow_up)
+        if any([files, media_selection, skill_ids, resolved_follow_up]):
             self._check_account_status(raise_error=True)
 
         file_data = None
@@ -2440,6 +2475,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 thinking_level=thinking_level,
                 skill_ids=skill_ids,
                 media_selection=media_selection,
+                follow_up=resolved_follow_up,
                 edit_prompt=edit_prompt,
                 task_mode=task_mode,
                 edit_parent_rid=edit_parent_rid,
@@ -2455,6 +2491,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     or chunk.deep_research_plan
                     or chunk.deep_research_document
                     or chunk.citations
+                    or chunk.follow_ups
                 )
                 if output is None or has_payload:
                     output = chunk
@@ -2517,6 +2554,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         task_mode: bool = False,
         edit_parent_rid: str = "",
         edit_parent_rcid: str = "",
+        follow_up: FollowUpSuggestion | dict[str, Any] | None = None,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Generates contents with prompt in streaming mode.
@@ -2547,7 +2585,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             `"low"`, the web UI's standard level.
         tool: `MediaTool | str`, optional
             One live tool to enable: `"image"`, `"video"`, `"music"`, `"canvas"`,
-            `"search"`, or `"deep_research"`. Selecting multiple tools raises an error.
+            `"search"`, `"deep_research"`, or `"guided_learning"`. Selecting multiple
+            tools raises an error.
         image_options: `ImageOptions | dict`, optional
             Single-select aspect ratio/format options for `tool="image"`.
         video_options: `VideoOptions | dict`, optional
@@ -2562,6 +2601,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             Parent model turn reply id for edit-prompt requests.
         edit_parent_rcid: `str`, optional
             Parent model turn reply candidate id for edit-prompt requests.
+        follow_up: `FollowUpSuggestion | dict`, optional
+            A follow-up or elicitation suggestion from ``response.follow_ups``.
         kwargs: `dict`, optional
             Additional arguments passed to `curl_cffi.requests.AsyncSession.stream`.
 
@@ -2589,7 +2630,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             video_options=video_options,
             music_options=music_options,
         )
-        if any([files, media_selection, skill_ids]):
+        resolved_follow_up = resolve_follow_up(follow_up)
+        if any([files, media_selection, skill_ids, resolved_follow_up]):
             self._check_account_status(raise_error=True)
 
         file_data = None
@@ -2623,7 +2665,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 "last_thoughts": {},
             }
             output = None
-            async for output in self._generate(
+            stream = self._generate(
                 prompt=prompt,
                 req_file_data=file_data,
                 model=model,
@@ -2633,13 +2675,18 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 thinking_level=thinking_level,
                 skill_ids=skill_ids,
                 media_selection=media_selection,
+                follow_up=resolved_follow_up,
                 edit_prompt=edit_prompt,
                 task_mode=task_mode,
                 edit_parent_rid=edit_parent_rid,
                 edit_parent_rcid=edit_parent_rcid,
                 **kwargs,
-            ):
-                yield output
+            )
+            try:
+                async for output in stream:
+                    yield output
+            finally:
+                await stream.aclose()
 
             if output and isinstance(chat, ChatSession):
                 output.metadata = chat.metadata
@@ -2665,6 +2712,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         thinking_level: ThinkingLevel | str | None = None,
         skill_ids: list[str] | None = None,
         media_selection: ResolvedMediaSelection | None = None,
+        follow_up: ResolvedFollowUp | None = None,
         edit_prompt: bool = False,
         task_mode: bool = False,
         edit_parent_rid: str = "",
@@ -2717,7 +2765,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         yielded = False
         try:
-            async for process_output in self._generate_process_session(
+            stream = self._generate_process_session(
                 prompt=prompt,
                 model=target_model,
                 chat=chat,
@@ -2727,13 +2775,18 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 req_file_data=req_file_data,
                 skill_ids=skill_ids,
                 media_selection=media_selection,
+                follow_up=follow_up,
                 edit_prompt=edit_prompt,
                 task_mode=task_mode,
                 edit_parent_rid=edit_parent_rid,
                 edit_parent_rcid=edit_parent_rcid,
-            ):
-                yielded = True
-                yield process_output
+            )
+            try:
+                async for process_output in stream:
+                    yielded = True
+                    yield process_output
+            finally:
+                await stream.aclose()
         except UsageLimitExceededError as exc:
             if not yielded and chat and chat_backup:
                 chat.metadata = chat_backup["metadata"]
@@ -2796,8 +2849,31 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             )
         return exc
 
+    @staticmethod
+    def _merge_event_text(
+        text: str,
+        follow_ups: list[FollowUpSuggestion],
+        event_text: str,
+        *,
+        strip_partial_tag: bool = False,
+    ) -> tuple[str, list[FollowUpSuggestion]]:
+        """Prefer parsed candidate text; clean fallback text when it is empty."""
+        if text:
+            return text, follow_ups
+        fallback_text, fallback_follow_ups = parse_follow_ups(
+            event_text,
+            strip_partial_tag=strip_partial_tag,
+        )
+        return fallback_text, follow_ups or fallback_follow_ups
+
     def _parse_candidate(
-        self, candidate_data: list[Any], cid: str, rid: str, rcid: str
+        self,
+        candidate_data: list[Any],
+        cid: str,
+        rid: str,
+        rcid: str,
+        *,
+        strip_partial_tag: bool = False,
     ) -> tuple[
         str,
         str,
@@ -2807,6 +2883,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         list[GeneratedMedia],
         list[Citation],
         list[Any],
+        list[FollowUpSuggestion],
         Any,
     ]:
         """Parses individual candidate data from the Gemini response.
@@ -2833,6 +2910,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 - generated_videos: List of videos generated by the model.
                 - generated_media: List of media (music/audio) generated by the model.
                 - citations: Web sources resolving the `[cite: N]` markers in the text.
+                - canvas_artifacts: Canvas file artifacts attached to the reply.
+                - follow_ups: Follow-up and elicitation suggestions parsed from the reply.
 
         """
         text = get_nested_value(candidate_data, [1, 0], "")
@@ -2842,6 +2921,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         # Cleanup googleusercontent artifacts
         text = ARTIFACTS_RE.sub("", text)
+        text, follow_ups = parse_follow_ups(text, strip_partial_tag=strip_partial_tag)
 
         thoughts = get_nested_value(candidate_data, [37, 0, 0]) or ""
 
@@ -2987,6 +3067,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             generated_media,
             citations,
             canvas_artifacts,
+            follow_ups,
             task_progress,
         )
 
@@ -3419,6 +3500,7 @@ class ChatSession:
         video_options: VideoOptions | dict[str, Any] | None = None,
         music_options: MusicOptions | dict[str, Any] | None = None,
         task_mode: bool | None = None,
+        follow_up: FollowUpSuggestion | dict[str, Any] | None = None,
         **kwargs,
     ) -> ModelOutput:
         """Generates contents with prompt.
@@ -3439,7 +3521,8 @@ class ChatSession:
             `"low"`, the web UI's standard level.
         tool: `MediaTool | str`, optional
             One live tool to enable: `"image"`, `"video"`, `"music"`, `"canvas"`,
-            `"search"`, or `"deep_research"`. Selecting multiple tools raises an error.
+            `"search"`, `"deep_research"`, or `"guided_learning"`. Selecting multiple
+            tools raises an error.
         image_options: `ImageOptions | dict`, optional
             Single-select aspect ratio/format options for `tool="image"`.
         video_options: `VideoOptions | dict`, optional
@@ -3449,6 +3532,8 @@ class ChatSession:
         task_mode: `bool | None`, optional
             Run in Tasks mode; defaults to the session's current task
             mode after it has been enabled once.
+        follow_up: `FollowUpSuggestion | dict`, optional
+            A follow-up or elicitation suggestion from ``response.follow_ups``.
         kwargs: `dict`, optional
             Additional arguments which will be passed to the post request.
             Refer to `curl_cffi.requests.AsyncSession.request` for more information.
@@ -3483,6 +3568,7 @@ class ChatSession:
             image_options=image_options,
             video_options=video_options,
             music_options=music_options,
+            follow_up=follow_up,
             task_mode=self._task_mode if task_mode is None else task_mode,
             **kwargs,
         )
@@ -3595,7 +3681,7 @@ class ChatSession:
         edit_parent_rid, edit_parent_rcid = await self._resolve_edit_parent(
             turn_index, rid, rcid, history_limit
         )
-        async for chunk in self.geminiclient.generate_content_stream(
+        stream = self.geminiclient.generate_content_stream(
             prompt=prompt,
             files=files,
             model=self.model,
@@ -3612,8 +3698,12 @@ class ChatSession:
             edit_parent_rid=edit_parent_rid,
             edit_parent_rcid=edit_parent_rcid,
             **kwargs,
-        ):
-            yield chunk
+        )
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            await stream.aclose()
 
     async def send_message_stream(
         self,
@@ -3627,6 +3717,7 @@ class ChatSession:
         video_options: VideoOptions | dict[str, Any] | None = None,
         music_options: MusicOptions | dict[str, Any] | None = None,
         task_mode: bool | None = None,
+        follow_up: FollowUpSuggestion | dict[str, Any] | None = None,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Generates contents with prompt in streaming mode within this chat session.
@@ -3648,7 +3739,8 @@ class ChatSession:
             Reasoning depth: `"low"`, `"medium"` or `"high"`.
         tool: `MediaTool | str`, optional
             One live tool to enable for this turn: `"image"`, `"video"`,
-            `"music"`, `"canvas"`, `"search"`, or `"deep_research"`.
+            `"music"`, `"canvas"`, `"search"`, `"deep_research"`, or
+            `"guided_learning"`.
         image_options: `ImageOptions | dict`, optional
             Single-select aspect ratio/format options for `tool="image"`.
         video_options: `VideoOptions | dict`, optional
@@ -3658,6 +3750,8 @@ class ChatSession:
         task_mode: `bool | None`, optional
             Run in Tasks mode; defaults to the session's current task
             mode after it has been enabled once.
+        follow_up: `FollowUpSuggestion | dict`, optional
+            A follow-up or elicitation suggestion from ``response.follow_ups``.
         kwargs: `dict`, optional
             Additional arguments passed to the streaming request.
 
@@ -3667,7 +3761,7 @@ class ChatSession:
             Partial output data containing text deltas.
 
         """
-        async for output in self.geminiclient.generate_content_stream(
+        stream = self.geminiclient.generate_content_stream(
             prompt=prompt,
             files=files,
             model=self.model,
@@ -3679,10 +3773,15 @@ class ChatSession:
             image_options=image_options,
             video_options=video_options,
             music_options=music_options,
+            follow_up=follow_up,
             task_mode=self._task_mode if task_mode is None else task_mode,
             **kwargs,
-        ):
-            yield output
+        )
+        try:
+            async for output in stream:
+                yield output
+        finally:
+            await stream.aclose()
 
     def choose_candidate(self, index: int) -> ModelOutput:
         """Choose a candidate from the last `ModelOutput` to control the ongoing conversation flow.

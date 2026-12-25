@@ -5,6 +5,7 @@ from pydantic import BaseModel
 from .artifact import CanvasArtifact
 from .candidate import Candidate
 from .citation import Citation
+from .followup import FollowUpSuggestion
 from .image import Image
 from .research import DeepResearchDocument, DeepResearchPlan
 from .task import TaskProgress
@@ -74,6 +75,10 @@ class ModelOutput(BaseModel):
     @property
     def citations(self) -> list[Citation]:
         return self.candidates[self.chosen].citations
+
+    @property
+    def follow_ups(self) -> list[FollowUpSuggestion]:
+        return self.candidates[self.chosen].follow_ups
 
     @property
     def deep_research_plan(self) -> DeepResearchPlan | None:

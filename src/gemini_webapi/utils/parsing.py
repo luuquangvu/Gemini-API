@@ -8,8 +8,10 @@ import msgspec
 
 from .logger import logger
 
+_XSSI_PREFIX = ")]}'"
 _LENGTH_MARKER_PATTERN = re.compile(r"([0-9]+)\n")
-_FLICKER_ESC_RE = re.compile(r"\\+[`*_~].*$")
+# Avoid quadratic backtracking; matching semantics unchanged.
+_FLICKER_ESC_RE = re.compile(r"(?<!\\)\\+[`*_~].*$")
 
 
 def get_clean_text(s: str) -> str:
@@ -19,7 +21,13 @@ def get_clean_text(s: str) -> str:
 
     s = s.removesuffix("\n```")
 
-    return s if "\\" not in s else _FLICKER_ESC_RE.sub("", s)
+    first_backslash = s.find("\\")
+    if first_backslash < 0:
+        return s
+    match = _FLICKER_ESC_RE.search(s, first_backslash)
+    if match is None:
+        return s
+    return s[: match.start()] + s[match.end() :]
 
 
 def get_delta_by_fp_len(new_raw: str, last_sent_clean: str, is_final: bool) -> tuple[str, str]:
@@ -228,12 +236,11 @@ class StreamingFrameParser:
         if self.prefix_checked:
             return
 
-        prefix = ")]}'"
-        if len(self.buffer) < len(prefix) and prefix.startswith(self.buffer):
+        if len(self.buffer) < len(_XSSI_PREFIX) and _XSSI_PREFIX.startswith(self.buffer):
             return
 
-        if self.buffer.startswith(prefix):
-            self.buffer = self.buffer[len(prefix) :].lstrip()
+        if self.buffer.startswith(_XSSI_PREFIX):
+            self.buffer = self.buffer[len(_XSSI_PREFIX) :].lstrip()
 
         self.prefix_checked = True
 
@@ -271,7 +278,23 @@ class StreamingFrameParser:
 
         idx = self.payload_start + self.scanned_chars
         limit = len(self.buffer)
+        if idx >= limit or self.scanned_units >= self.expected_units:
+            return
 
+        remaining_units = self.expected_units - self.scanned_units
+        # First frame consumes at most remaining_units chars.
+        segment = self.buffer[idx : min(limit, idx + remaining_units)]
+        if segment.isascii():
+            units = len(segment)
+        else:
+            # UTF-16 units: BMP=1, non-BMP=2 (JS string length).
+            units = len(segment.encode("utf-16-le", "surrogatepass")) // 2
+        if units <= remaining_units:
+            self.scanned_chars += len(segment)
+            self.scanned_units += units
+            return
+
+        # Fallback for surrogate-pair boundaries.
         while self.scanned_units < self.expected_units and idx < limit:
             unit_count = 2 if ord(self.buffer[idx]) > 0xFFFF else 1
             if self.scanned_units + unit_count > self.expected_units:
@@ -293,14 +316,15 @@ def extract_json_from_response(text: str) -> list:
         )
 
     content = text
-    content = content.removeprefix(")]}'")
+    content = content.removeprefix(_XSSI_PREFIX)
     content = content.lstrip()
 
-    frame_parser = StreamingFrameParser()
-    result = frame_parser.feed(content)
-    result.extend(frame_parser.flush())
-    if result:
-        return result
+    if content and (content[0].isdigit() or content.startswith(_XSSI_PREFIX)):
+        frame_parser = StreamingFrameParser()
+        result = frame_parser.feed(content)
+        result.extend(frame_parser.flush())
+        if result:
+            return result
 
     # Extract the entire content if parsing by frames failed
     content_stripped = content.strip()
