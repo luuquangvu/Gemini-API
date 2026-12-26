@@ -113,6 +113,7 @@ class ProcessSessionEvent:
     text: str = ""
     model_id: str = ""
     model_name: str = ""
+    title: str = ""
     done: bool = False
     conversation_token: str = ""
     candidate: list[Any] | None = None
@@ -992,6 +993,8 @@ def _decode_frame(frame: Any) -> ProcessSessionEvent | None:
             event.rcid,
             event.text,
             event.model_id,
+            event.model_name,
+            event.title,
             event.candidate,
             event.task_progress,
             event.done,
@@ -1046,6 +1049,8 @@ def _decode_payload_string(value: str, event: ProcessSessionEvent) -> None:
         event.model_id = model_id
     if model_name := get_string(container, [43]):
         event.model_name = model_name
+    if title := get_string(container, [11, 1]):
+        event.title = title
     if conversation_token := get_string(container, [26]):
         event.conversation_token = conversation_token
 

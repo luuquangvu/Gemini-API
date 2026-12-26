@@ -1,3 +1,4 @@
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -105,9 +106,84 @@ class ChatMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._recent_chats: list[ChatInfo] | None = None
+        self._recent_chats_next_page_token: str | None = None
+        self._recent_chats_seen_page_tokens: set[str] = set()
+
+    @staticmethod
+    def _parse_chat_list(part_body: Any) -> tuple[list[ChatInfo], str | None]:
+        """Parse one MaZiqc response body into chats plus its continuation token."""
+        next_page_token = get_nested_value(part_body, [1])
+        if not isinstance(next_page_token, str) or not next_page_token:
+            next_page_token = None
+
+        chats: list[ChatInfo] = []
+        chat_list = get_nested_value(part_body, [2])
+        if isinstance(chat_list, list):
+            seen: set[str] = set()
+            for chat_data in chat_list:
+                if not (isinstance(chat_data, list) and len(chat_data) > 1):
+                    continue
+                cid = get_nested_value(chat_data, [0], "")
+                if not cid or cid in seen:
+                    continue
+
+                title = get_nested_value(chat_data, [1], "")
+                is_pinned = bool(get_nested_value(chat_data, [2]))
+                timestamp_data = get_nested_value(chat_data, [5])
+                timestamp = 0.0
+                if isinstance(timestamp_data, list) and len(timestamp_data) >= 2:
+                    seconds = timestamp_data[0]
+                    nanos = timestamp_data[1]
+                    timestamp = float(seconds) + (float(nanos) / 1e9)
+
+                seen.add(cid)
+                chats.append(
+                    ChatInfo(
+                        cid=cid,
+                        title=title,
+                        is_pinned=is_pinned,
+                        timestamp=timestamp,
+                    )
+                )
+        return chats, next_page_token
+
+    async def _fetch_chat_page(
+        self, page_size: int, page_token: str | None = None
+    ) -> tuple[list[ChatInfo], str | None]:
+        """Fetch one page of conversations using the live MaZiqc pagination payload."""
+        response_chats = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.LIST_CONVERSATIONS,
+                    payload=msgspec.json.encode(
+                        [
+                            page_size,
+                            page_token,
+                            [None, None, 1, None, None, None, None, None, None, 1],
+                        ]
+                    ).decode("utf-8"),
+                ),
+            ]
+        )
+
+        chats_json = self._parse_rpc_results(response_chats.text, GRPC.LIST_CONVERSATIONS)
+        chats: list[ChatInfo] = []
+        next_page_token: str | None = None
+        seen: set[str] = set()
+        for part_body in chats_json:
+            page_chats, page_token = self._parse_chat_list(part_body)
+            if page_token is not None:
+                next_page_token = page_token
+            for chat in page_chats:
+                if chat.cid not in seen:
+                    seen.add(chat.cid)
+                    chats.append(chat)
+            if isinstance(get_nested_value(part_body, [2]), list):
+                break
+        return chats, next_page_token
 
     async def _fetch_recent_chats(self, recent: int = 26) -> None:
-        """Fetch and parse recent chats.
+        """Fetch the initial (newest) page of chats and retain its continuation token.
 
         The default page size follows the sidebar formula for a typical desktop
         viewport: ``clamp(ceil(innerHeight / 36) + 5, 13, 60)``.
@@ -115,58 +191,191 @@ class ChatMixin:
         if not self._check_account_status():
             return
 
-        recent_chats: list[ChatInfo] = []
+        chats, next_page_token = await self._fetch_chat_page(recent, None)
+        self._recent_chats = chats
+        self._recent_chats_next_page_token = next_page_token
+        self._recent_chats_seen_page_tokens = set()
 
-        response_chats = await self._batch_execute(
-            [
-                RPCData(
-                    rpcid=GRPC.LIST_CONVERSATIONS,
-                    payload=msgspec.json.encode(
-                        [recent, None, [None, None, 1, None, None, None, None, None, None, 1]]
-                    ).decode("utf-8"),
-                ),
-            ]
-        )
+    async def fetch_more_chats(self, page_size: int = 20) -> list[ChatInfo]:
+        """Fetch the next page of older chats, mirroring sidebar infinite scroll.
 
-        chats_json = self._parse_rpc_results(response_chats.text, GRPC.LIST_CONVERSATIONS)
-        for part_body in chats_json:
-            chat_list = get_nested_value(part_body, [2])
-            if isinstance(chat_list, list):
-                for chat_data in chat_list:
-                    if isinstance(chat_data, list) and len(chat_data) > 1:
-                        cid = get_nested_value(chat_data, [0], "")
-                        title = get_nested_value(chat_data, [1], "")
-                        is_pinned = bool(get_nested_value(chat_data, [2]))
-                        timestamp_data = get_nested_value(chat_data, [5])
-                        timestamp = 0.0
-                        if isinstance(timestamp_data, list) and len(timestamp_data) >= 2:
-                            seconds = timestamp_data[0]
-                            nanos = timestamp_data[1]
-                            timestamp = float(seconds) + (float(nanos) / 1e9)
+        Live web requests 20 conversations per older page with the continuation token
+        returned by the previous ``MaZiqc`` response.
 
-                        if cid and all(c.cid != cid for c in recent_chats):
-                            recent_chats.append(
-                                ChatInfo(
-                                    cid=cid,
-                                    title=title,
-                                    is_pinned=is_pinned,
-                                    timestamp=timestamp,
-                                )
-                            )
+        Parameters
+        ----------
+        page_size: `int`, optional
+            Number of chats to request for this older page, by default 20.
+
+        Returns
+        -------
+        `list[gemini_webapi.types.ChatInfo]`
+            Newly loaded chats appended to the cache. Empty when there are no more
+            pages (or when the client has no initialized chat cache).
+
+        """
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+        if not self._check_account_status():
+            logger.warning("[list_chats] Account is unavailable; cannot load older chats.")
+            return []
+        if self._recent_chats is None:
+            return []
+
+        token = self._recent_chats_next_page_token
+        if not token:
+            return []
+        if token in self._recent_chats_seen_page_tokens:
+            logger.warning("[list_chats] Continuation token cycle detected; stopping pagination.")
+            self._recent_chats_next_page_token = None
+            return []
+
+        page_chats, next_page_token = await self._fetch_chat_page(page_size, token)
+        self._recent_chats_seen_page_tokens.add(token)
+        if next_page_token in self._recent_chats_seen_page_tokens:
+            logger.warning("[list_chats] Continuation token cycle detected; stopping pagination.")
+            next_page_token = None
+
+        seen = {chat.cid for chat in self._recent_chats}
+        added = [chat for chat in page_chats if chat.cid not in seen]
+        self._recent_chats.extend(added)
+        self._recent_chats_next_page_token = next_page_token
+        return added
+
+    def _remember_chat_turn(
+        self,
+        cid: str,
+        prompt: str,
+        *,
+        timestamp: float | None = None,
+        title: str | None = None,
+    ) -> None:
+        """Update the cached conversation list after a successful non-temporary turn.
+
+        Mirrors the live web's local store update: a new or not-yet-cached conversation
+        is inserted with the generated title (or the prompt placeholder when no title
+        event arrived), an existing conversation gets its timestamp bumped, and the list
+        is sorted pinned-first then newest-first.
+        """
+        if self._recent_chats is None or not cid:
+            return
+
+        now = time.time() if timestamp is None else timestamp
+        for index, chat in enumerate(self._recent_chats):
+            if chat.cid == cid:
+                updates: dict[str, Any] = {"timestamp": max(chat.timestamp, now)}
+                if title:
+                    updates["title"] = title
+                self._recent_chats[index] = chat.model_copy(update=updates)
                 break
+        else:
+            self._recent_chats.append(
+                ChatInfo(
+                    cid=cid,
+                    title=title or prompt[:128],
+                    is_pinned=False,
+                    timestamp=now,
+                )
+            )
 
-        self._recent_chats = recent_chats
+        self._recent_chats.sort(key=lambda chat: (not chat.is_pinned, -chat.timestamp))
 
-    def list_chats(self) -> list[ChatInfo] | None:
-        """List all conversations.
+    async def fetch_all_chats(
+        self,
+        *,
+        refresh: bool = False,
+        page_size: int = 20,
+    ) -> list[ChatInfo] | None:
+        """Explicitly load every remaining older page of chat history.
+
+        Equivalent to scrolling the live web sidebar all the way to the bottom.
+        Prefer ``list_chats()`` / ``fetch_more_chats()`` when mirroring lazy loading.
+
+        Parameters
+        ----------
+        refresh: `bool`, optional
+            Reload the newest page from Gemini before loading older pages.
+        page_size: `int`, optional
+            Number of chats requested per older page, by default 20.
 
         Returns
         -------
         `list[gemini_webapi.types.ChatInfo] | None`
-            The list of conversations. Returns `None` if the client holds no session cache.
+            Every loaded conversation, or `None` if the client holds no session cache.
 
         """
-        return self._recent_chats
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+
+        if refresh:
+            if not self._check_account_status():
+                return None
+            await self._fetch_recent_chats()
+        if self._recent_chats is None:
+            return None
+
+        while self._recent_chats_next_page_token:
+            token = self._recent_chats_next_page_token
+            await self.fetch_more_chats(page_size=page_size)
+            if self._recent_chats_next_page_token == token:
+                break
+        return list(self._recent_chats)
+
+    async def list_chats(
+        self,
+        limit: int | None = None,
+        *,
+        refresh: bool = False,
+        page_size: int = 20,
+    ) -> list[ChatInfo] | None:
+        """List currently loaded conversations, optionally loading up to a limit.
+
+        By default this behaves like the live web sidebar before scrolling: it returns
+        the pages already cached (the initial page after client init, plus any pages
+        loaded through ``fetch_more_chats``) without fetching every older page. Pass
+        ``limit`` to lazily load older pages until that many chats are available, or
+        call ``fetch_all_chats`` to explicitly scroll to the end of history.
+
+        Parameters
+        ----------
+        limit: `int`, optional
+            Maximum number of chats to return. When provided, older pages are loaded
+            until at least ``limit`` chats are cached or history is exhausted. When
+            omitted, only currently loaded pages are returned without extra requests.
+        refresh: `bool`, optional
+            Reload the newest page from Gemini before returning, replacing the cached
+            page chain. Useful after generating content with this client or when
+            conversations were added or changed elsewhere.
+        page_size: `int`, optional
+            Number of chats requested per older page, by default 20 (live web value).
+
+        Returns
+        -------
+        `list[gemini_webapi.types.ChatInfo] | None`
+            The list of conversations, or `None` if the client holds no session cache.
+
+        """
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be non-negative")
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+
+        if refresh:
+            if not self._check_account_status():
+                return None
+            await self._fetch_recent_chats()
+        if self._recent_chats is None:
+            return None
+
+        if limit is not None:
+            while self._recent_chats_next_page_token and len(self._recent_chats) < limit:
+                token = self._recent_chats_next_page_token
+                await self.fetch_more_chats(page_size=page_size)
+                if self._recent_chats_next_page_token == token:
+                    break
+            return list(self._recent_chats[:limit])
+
+        return list(self._recent_chats)
 
     async def read_chat(self, cid: str, limit: int = 10) -> ChatHistory | None:
         """Fetch the complete conversation history by chat ID, ordered from the latest turn to the oldest.
@@ -458,11 +667,11 @@ class ChatMixin:
             if isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], list):
                 raw = raw[0]
             return TaskGoal.from_rpc(raw)
-        detail = _rpc_error_detail(response.text, GRPC.GET_REMY_GOAL)
         error = get_batchexecute_error(response.text, GRPC.GET_REMY_GOAL)
-        if error is not None and error.is_not_found:
-            return None
-        if detail:
+        if error is not None:
+            if error.is_not_found:
+                return None
+            detail = format_rpc_error_detail(error)
             raise APIError(f"Failed to fetch goal for {cid!r}: {detail}", response=response)
         return None
 

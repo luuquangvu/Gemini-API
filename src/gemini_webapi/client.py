@@ -87,7 +87,6 @@ from .utils import (
     get_delta_by_fp_len,
     get_nested_value,
     get_rich_content_field,
-    iter_nested,
     logger,
     parse_file_name,
     rotate_1psidts,
@@ -152,13 +151,7 @@ _USAGE_ASSET_HOST_SUFFIXES = ("google.com", "gstatic.com")
 _MODEL_VERSION_PREFIX_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?-")
 
 
-def _usage_body_marks_unauthenticated(text: Any) -> bool:
-    if not isinstance(text, str) or not text.strip():
-        return False
-    try:
-        payload = extract_json_payload_from_response(text)
-    except (TypeError, ValueError):
-        return False
+def _payload_marks_unauthenticated(payload: Any) -> bool:
     if not isinstance(payload, list):
         return False
     return any(
@@ -169,24 +162,45 @@ def _usage_body_marks_unauthenticated(text: Any) -> bool:
     )
 
 
-def _usage_rejection_reason(payload: Any) -> str | None:
-    for node in iter_nested(payload):
+def _usage_body_marks_unauthenticated(text: Any) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    try:
+        payload = extract_json_payload_from_response(text)
+    except (TypeError, ValueError):
+        return False
+    return _payload_marks_unauthenticated(payload)
+
+
+def _collect_usage_payload(
+    payload: Any,
+) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Collect usage candidates, rejection reason, and GraphQL errors in one pass."""
+    rejection_reason: str | None = None
+    candidates: list[dict[str, Any]] = []
+    graphql_errors: list[dict[str, Any]] = []
+
+    def walk(node: Any) -> None:
+        nonlocal rejection_reason
         if isinstance(node, dict):
-            reason = node.get("rejectionReason")
-            if isinstance(reason, str):
-                return reason
-    return None
+            if rejection_reason is None:
+                reason = node.get("rejectionReason")
+                if isinstance(reason, str):
+                    rejection_reason = reason
+            raw_errors = node.get("errors")
+            if isinstance(raw_errors, list):
+                graphql_errors.extend(item for item in raw_errors if isinstance(item, dict))
+            info = node.get("getUsageInfo")
+            if isinstance(info, dict) and ("pools" in info or "subscriptionTier" in info):
+                candidates.append(info)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
 
-
-def _usage_graphql_errors(payload: Any) -> list[dict[str, Any]]:
-    errors: list[dict[str, Any]] = []
-    for node in iter_nested(payload):
-        if not isinstance(node, dict):
-            continue
-        raw_errors = node.get("errors")
-        if isinstance(raw_errors, list):
-            errors.extend(item for item in raw_errors if isinstance(item, dict))
-    return errors
+    walk(payload)
+    return rejection_reason, candidates, graphql_errors
 
 
 def _format_graphql_errors(errors: list[dict[str, Any]]) -> str:
@@ -446,6 +460,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         "_process_session",
         "_ps_lock",
         "_recent_chats",  # From ChatMixin
+        "_recent_chats_next_page_token",  # From ChatMixin
+        "_recent_chats_seen_page_tokens",  # From ChatMixin
         "_reqid",
         "_running",
         "_sessionid",
@@ -1071,10 +1087,10 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 continue
             if len(part) < 2 or part[0] != "wrb.fr":
                 continue
-            if get_nested_value(part, [1]) != target_id:
+            if part[1] != target_id:
                 continue
 
-            part_body_str = get_nested_value(part, [2])
+            part_body_str = part[2] if len(part) > 2 else None
             if part_body_str is not None:
                 try:
                     yield msgspec.json.decode(part_body_str)
@@ -1363,18 +1379,6 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             ),
         }
         graphql_url = with_authuser(str(Endpoint.GRAPHQL_USAGE), self.authuser)
-        candidates: list[dict[str, Any]] = []
-
-        def collect_usage_info(node: Any) -> None:
-            if isinstance(node, dict):
-                info = node.get("getUsageInfo")
-                if isinstance(info, dict) and ("pools" in info or "subscriptionTier" in info):
-                    candidates.append(info)
-                for value in node.values():
-                    collect_usage_info(value)
-            elif isinstance(node, list):
-                for item in node:
-                    collect_usage_info(item)
 
         response: Response | None = None
         payload: Any = None
@@ -1412,28 +1416,26 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 raise APIError(
                     "Failed to fetch usage info. Incomplete response body.", response=response
                 )
-            if _usage_body_marks_unauthenticated(response_text):
-                self._mark_unauthenticated()
-                raise AuthError(f"Failed to fetch usage info. Status: {response.status_code}")
             try:
-                payload = extract_json_from_response(response_text)
+                parsed_payload = extract_json_payload_from_response(response_text)
             except (TypeError, ValueError) as exc:
                 if attempt < 2:
                     await asyncio.sleep(0.15 * (2**attempt))
                     continue
                 raise APIError("Failed to fetch usage info. Invalid response JSON.") from exc
+            if _payload_marks_unauthenticated(parsed_payload):
+                self._mark_unauthenticated()
+                raise AuthError(f"Failed to fetch usage info. Status: {response.status_code}")
+            payload = parsed_payload if isinstance(parsed_payload, list) else [parsed_payload]
             break
 
-        rejection_reason = _usage_rejection_reason(payload)
+        rejection_reason, candidates, graphql_errors = _collect_usage_payload(payload)
         if rejection_reason is not None and rejection_reason != "OK":
             raise APIError(
                 f"Failed to fetch usage info. Usage limits unavailable: {rejection_reason}",
                 response=response,
             )
 
-        candidates = []
-        collect_usage_info(payload)
-        graphql_errors = _usage_graphql_errors(payload)
         if not candidates:
             if graphql_errors:
                 detail = _format_graphql_errors(graphql_errors)
@@ -2164,6 +2166,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 async for event in event_stream:
                     if event.task_progress:
                         stream_task_events.extend(event.task_progress)
+                    if event.title:
+                        session_state["title"] = event.title
                     if event.done:
                         saw_done = True
                     if event.cid:
@@ -2368,6 +2372,8 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                     if not edit_prompt:
                         chat._turn_index = turn_index + 1
                     chat._temporary = temporary
+                if isinstance(session_state, dict):
+                    session_state["final_cid"] = cid
             finally:
                 if event_stream is not None:
                     await event_stream.aclose()
@@ -2870,6 +2876,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 "last_texts": {},
                 "last_thoughts": {},
             }
+        # Per-attempt metadata must not leak from a failed @running attempt.
+        session_state.pop("title", None)
+        session_state.pop("final_cid", None)
 
         target_model = (
             selected or (self._task_model() if task_mode else None) or self._default_model()
@@ -2878,6 +2887,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             raise APIError("No model is available for processSession. Call client.init() first.")
 
         yielded = False
+        last_cid = ""
         try:
             stream = self._generate_process_session(
                 prompt=prompt,
@@ -2898,6 +2908,9 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             try:
                 async for process_output in stream:
                     yielded = True
+                    metadata = getattr(process_output, "metadata", None)
+                    if metadata and isinstance(metadata[0], str) and metadata[0]:
+                        last_cid = metadata[0]
                     yield process_output
             finally:
                 await stream.aclose()
@@ -2924,6 +2937,15 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 chat._turn_index = chat_backup["_turn_index"]
                 chat._process_token = chat_backup["_process_token"]
             raise
+
+        final_cid = last_cid or str(session_state.get("final_cid") or "")
+        final_title = str(session_state.get("title") or "") or None
+        if final_cid and not temporary:
+            self._remember_chat_turn(
+                final_cid,
+                prompt,
+                title=final_title,
+            )
 
     async def _enrich_usage_limit_error(
         self, exc: UsageLimitExceededError

@@ -423,14 +423,31 @@ async def main():
 asyncio.run(main())
 ```
 
-To list all recent chats, use `GeminiClient.list_chats`:
+To list chats, use `GeminiClient.list_chats`. Like the live web sidebar, `list_chats()`
+returns only the pages already loaded (the initial page after init, plus pages fetched by
+`fetch_more_chats`, which loads 20 older chats per call). Successful non-temporary
+generations also update the cached list locally like the live web (new conversations are
+added with the streamed `TITLE_GENERATION` title when available, falling back to a
+prompt-based placeholder; existing ones bump their timestamp). Pass
+`limit` to lazily load until enough chats are cached, or call `fetch_all_chats` to
+explicitly load the entire history:
 
 ```python
 async def main():
-    chats = client.list_chats()
+    # Currently loaded page(s), matching the live sidebar before scrolling
+    chats = await client.list_chats()
     if chats:
         for chat_info in chats:
             print(f"{chat_info.cid}: {chat_info.title}")
+
+    # Next page of 20 older chats, like scrolling to the bottom
+    older = await client.fetch_more_chats()
+
+    # Load older pages until at least 50 chats are cached (optionally refresh first)
+    newest = await client.list_chats(limit=50, refresh=True)
+
+    # Explicitly scroll to the end and load every older page
+    all_chats = await client.fetch_all_chats()
 
 
 asyncio.run(main())

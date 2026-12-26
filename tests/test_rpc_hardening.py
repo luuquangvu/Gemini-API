@@ -24,7 +24,7 @@ from gemini_webapi.constants import (
     Endpoint,
 )
 from gemini_webapi.exceptions import APIError, AuthError, UsageLimitExceededError
-from gemini_webapi.types import AvailableModel, ChatInfo, RPCData
+from gemini_webapi.types import AvailableModel, Candidate, ChatInfo, ModelOutput, RPCData
 from gemini_webapi.utils.botguard import (
     BotGuardProvider,
     _normalize_node_path,
@@ -270,6 +270,409 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         read_payload = json.loads(batch.call_args.args[0][0].payload)
         assert read_payload == ["c_abc", 10, None, 1, [0], [4, 52, 12], None, 1]
 
+    async def test_list_chats_follows_live_continuation_token_until_exhausted(self):
+        client = GeminiClient()
+        initial = _response(
+            text=json.dumps(
+                [
+                    [
+                        "wrb.fr",
+                        GRPC.LIST_CONVERSATIONS,
+                        json.dumps(
+                            [
+                                None,
+                                "token-1",
+                                [
+                                    ["c_1", "First", None, None, None, [100, 250000000]],
+                                    ["c_2", "Second", False, None, None, [90, 0]],
+                                ],
+                            ]
+                        ),
+                    ]
+                ]
+            )
+        )
+        older = _response(
+            text=json.dumps(
+                [
+                    [
+                        "wrb.fr",
+                        GRPC.LIST_CONVERSATIONS,
+                        json.dumps(
+                            [
+                                None,
+                                "token-2",
+                                [
+                                    ["c_3", "Third", True, None, None, [80, 500000000]],
+                                    ["c_2", "Duplicate", False, None, None, [90, 0]],
+                                ],
+                            ]
+                        ),
+                    ]
+                ]
+            )
+        )
+        last = _response(
+            text=json.dumps(
+                [
+                    [
+                        "wrb.fr",
+                        GRPC.LIST_CONVERSATIONS,
+                        json.dumps(
+                            [
+                                None,
+                                None,
+                                [
+                                    ["c_4", "Fourth", False, None, None, [70, 0]],
+                                ],
+                            ]
+                        ),
+                    ]
+                ]
+            )
+        )
+        batch = AsyncMock(side_effect=[initial, older, last])
+        with patch.object(GeminiClient, "_batch_execute", batch):
+            await client._fetch_recent_chats()
+            initial = await client.list_chats()
+            assert [chat.cid for chat in initial or []] == ["c_1", "c_2"]
+            assert batch.await_count == 1
+            chats = await client.fetch_all_chats()
+
+        assert chats is not None
+        assert [chat.cid for chat in chats] == ["c_1", "c_2", "c_3", "c_4"]
+        assert chats[0].timestamp == 100.25
+        assert chats[2].is_pinned is True
+        payloads = [json.loads(call.args[0][0].payload) for call in batch.await_args_list]
+        filter_payload = [None, None, 1, None, None, None, None, None, None, 1]
+        assert payloads == [
+            [26, None, filter_payload],
+            [20, "token-1", filter_payload],
+            [20, "token-2", filter_payload],
+        ]
+
+    async def test_list_chats_limit_refresh_and_fetch_more_chats(self):
+        client = GeminiClient()
+
+        def chats_response(cids: list[str], token: str | None):
+            items = [[cid, cid, False, None, None, [1, 0]] for cid in cids]
+            return _response(
+                text=json.dumps(
+                    [
+                        [
+                            "wrb.fr",
+                            GRPC.LIST_CONVERSATIONS,
+                            json.dumps([None, token, items]),
+                        ]
+                    ]
+                )
+            )
+
+        batch = AsyncMock(
+            side_effect=[
+                chats_response(["c_1", "c_2"], "token-1"),
+                chats_response(["c_3", "c_4"], "token-2"),
+                chats_response(["c_5"], None),
+                chats_response(["c_new"], "token-new"),
+                chats_response(["c_new_old"], None),
+            ]
+        )
+        with patch.object(GeminiClient, "_batch_execute", batch):
+            await client._fetch_recent_chats()
+
+            cached = await client.list_chats()
+            assert [chat.cid for chat in cached or []] == ["c_1", "c_2"]
+            assert batch.await_count == 1
+
+            limited = await client.list_chats(limit=3)
+            assert [chat.cid for chat in limited or []] == ["c_1", "c_2", "c_3"]
+            assert batch.await_count == 2
+
+            more = await client.fetch_more_chats(page_size=5)
+            assert [chat.cid for chat in more] == ["c_5"]
+            assert json.loads(batch.await_args_list[-1].args[0][0].payload) == [
+                5,
+                "token-2",
+                [None, None, 1, None, None, None, None, None, None, 1],
+            ]
+
+            refreshed = await client.list_chats(limit=1, refresh=True)
+            assert [chat.cid for chat in refreshed or []] == ["c_new"]
+            assert json.loads(batch.await_args_list[-1].args[0][0].payload) == [
+                26,
+                None,
+                [None, None, 1, None, None, None, None, None, None, 1],
+            ]
+
+            older = await client.fetch_more_chats()
+            assert [chat.cid for chat in older] == ["c_new_old"]
+
+    async def test_fetch_chat_page_keeps_token_when_chat_list_is_missing(self):
+        client = GeminiClient()
+        response = _response(
+            text=json.dumps(
+                [
+                    [
+                        "wrb.fr",
+                        GRPC.LIST_CONVERSATIONS,
+                        json.dumps([None, "token-only", None]),
+                    ]
+                ]
+            )
+        )
+        with patch.object(GeminiClient, "_batch_execute", AsyncMock(return_value=response)):
+            await client._fetch_recent_chats()
+
+        assert client._recent_chats == []
+        assert client._recent_chats_next_page_token == "token-only"
+
+    async def test_list_chats_stops_on_cyclic_continuation_token(self):
+        client = GeminiClient()
+
+        def chats_response(cids: list[str], token: str | None):
+            items = [[cid, cid, False, None, None, [1, 0]] for cid in cids]
+            return _response(
+                text=json.dumps(
+                    [
+                        [
+                            "wrb.fr",
+                            GRPC.LIST_CONVERSATIONS,
+                            json.dumps([None, token, items]),
+                        ]
+                    ]
+                )
+            )
+
+        batch = AsyncMock(
+            side_effect=[
+                chats_response(["c_1"], "token-1"),
+                chats_response(["c_2"], "token-2"),
+                chats_response(["c_3"], "token-1"),
+            ]
+        )
+        with patch.object(GeminiClient, "_batch_execute", batch):
+            chats = await client.fetch_all_chats(refresh=True)
+
+        assert [chat.cid for chat in chats or []] == ["c_1", "c_2", "c_3"]
+        assert batch.await_count == 3
+        assert client._recent_chats_next_page_token is None
+
+    async def test_list_chats_refresh_returns_none_when_account_unavailable(self):
+        client = GeminiClient()
+        client._recent_chats = [ChatInfo(cid="c_cached", title="Cached", timestamp=1.0)]
+        client.account_status = AccountStatus.UNAUTHENTICATED
+        batch = AsyncMock()
+        with patch.object(GeminiClient, "_batch_execute", batch):
+            assert await client.list_chats(refresh=True) is None
+            assert await client.fetch_all_chats(refresh=True) is None
+            assert await client.fetch_more_chats() == []
+        assert batch.await_count == 0
+
+    def test_remember_chat_turn_matches_live_local_cache_update(self):
+        client = GeminiClient()
+        client._recent_chats = [
+            ChatInfo(cid="c_pinned", title="Pinned", is_pinned=True, timestamp=50.0),
+            ChatInfo(cid="c_existing", title="Existing", timestamp=10.0),
+        ]
+        client._remember_chat_turn("c_existing", "ignored", timestamp=200.0)
+        assert [chat.cid for chat in client._recent_chats or []] == [
+            "c_pinned",
+            "c_existing",
+        ]
+        assert client._recent_chats[1].title == "Existing"
+        assert client._recent_chats[1].timestamp == 200.0
+
+        client._remember_chat_turn("c_existing", "ignored", timestamp=250.0, title="Renamed")
+        assert client._recent_chats[1].title == "Renamed"
+
+        client._remember_chat_turn("c_unknown", "legacy prompt", timestamp=300.0)
+        assert [chat.cid for chat in client._recent_chats or []] == [
+            "c_pinned",
+            "c_unknown",
+            "c_existing",
+        ]
+        assert client._recent_chats[1].title == "legacy prompt"
+        assert client._recent_chats[1].is_pinned is False
+
+        client._remember_chat_turn("c_new", "x" * 200, timestamp=150.0)
+        assert [chat.cid for chat in client._recent_chats or []] == [
+            "c_pinned",
+            "c_unknown",
+            "c_existing",
+            "c_new",
+        ]
+        assert len(client._recent_chats[3].title) == 128
+
+    async def test_successful_generation_updates_local_chat_cache(self):
+        client = GeminiClient()
+        client._running = True
+        client._recent_chats = [
+            ChatInfo(cid="c_pinned", title="Pinned", is_pinned=True, timestamp=50.0),
+            ChatInfo(cid="c_old", title="Old", timestamp=40.0),
+        ]
+        client._model_registry["gemini-pro"] = AvailableModel(
+            model_id="model-1",
+            model_name="gemini-pro",
+            display_name="Gemini Pro",
+            description="",
+            capacity=1,
+            model_number=3,
+        )
+
+        async def fake_stream(*args, **kwargs):
+            kwargs["session_state"]["title"] = "Generated Title"
+            yield ModelOutput(
+                metadata=["c_new", "r_new"],
+                candidates=[Candidate(rcid="rc_new", text="ok")],
+            )
+
+        with (
+            patch("gemini_webapi.components.chat_mixin.time.time", return_value=100.0),
+            patch.object(GeminiClient, "_generate_process_session", fake_stream),
+        ):
+            await client.generate_content("new prompt")
+
+        chats = await client.list_chats()
+        assert chats is not None
+        assert [chat.cid for chat in chats] == ["c_pinned", "c_new", "c_old"]
+        assert chats[1].title == "Generated Title"
+        assert chats[1].timestamp == 100.0
+
+        async def fake_temp_stream(*args, **kwargs):
+            yield ModelOutput(
+                metadata=["c_temp", "r_temp"],
+                candidates=[Candidate(rcid="rc_temp", text="temp")],
+            )
+
+        with patch.object(GeminiClient, "_generate_process_session", fake_temp_stream):
+            await client.generate_content("temporary prompt", temporary=True)
+
+        chats = await client.list_chats()
+        assert [chat.cid for chat in chats or []] == ["c_pinned", "c_new", "c_old"]
+
+    async def test_generation_after_temporary_switch_inserts_new_chat(self):
+        client = GeminiClient()
+        client._running = True
+        client._recent_chats = [ChatInfo(cid="c_old", title="Old", timestamp=40.0)]
+        client._model_registry["gemini-pro"] = AvailableModel(
+            model_id="model-1",
+            model_name="gemini-pro",
+            display_name="Gemini Pro",
+            description="",
+            capacity=1,
+            model_number=3,
+        )
+        chat = client.start_chat(metadata=["c_temp", "r_temp", "rc_temp"])
+        chat._temporary = True
+
+        async def fake_stream(*args, **kwargs):
+            yield ModelOutput(
+                metadata=["c_real", "r_real"],
+                candidates=[Candidate(rcid="rc_real", text="ok")],
+            )
+
+        with (
+            patch("gemini_webapi.components.chat_mixin.time.time", return_value=100.0),
+            patch.object(GeminiClient, "_generate_process_session", fake_stream),
+        ):
+            await client.generate_content("real prompt", chat=chat)
+
+        chats = await client.list_chats()
+        assert chats is not None
+        assert [chat.cid for chat in chats] == ["c_real", "c_old"]
+        assert chats[0].title == "real prompt"
+
+    async def test_generation_uses_final_cid_from_metadata_only_frame(self):
+        client = GeminiClient()
+        client._running = True
+        client._recent_chats = [ChatInfo(cid="c_old", title="Old", timestamp=40.0)]
+        client._model_registry["gemini-pro"] = AvailableModel(
+            model_id="model-1",
+            model_name="gemini-pro",
+            display_name="Gemini Pro",
+            description="",
+            capacity=1,
+            model_number=3,
+        )
+
+        async def fake_stream(*args, **kwargs):
+            session_state = kwargs["session_state"]
+            yield ModelOutput(
+                metadata=["", "r_new"],
+                candidates=[Candidate(rcid="rc_new", text="ok")],
+            )
+            session_state["final_cid"] = "c_trailing"
+
+        with (
+            patch("gemini_webapi.components.chat_mixin.time.time", return_value=100.0),
+            patch.object(GeminiClient, "_generate_process_session", fake_stream),
+        ):
+            await client.generate_content("trailing cid prompt")
+
+        chats = await client.list_chats()
+        assert [chat.cid for chat in chats or []] == ["c_trailing", "c_old"]
+
+    async def test_streaming_generation_updates_local_chat_cache(self):
+        client = GeminiClient()
+        client._running = True
+        client._recent_chats = [ChatInfo(cid="c_old", title="Old", timestamp=40.0)]
+        client._model_registry["gemini-pro"] = AvailableModel(
+            model_id="model-1",
+            model_name="gemini-pro",
+            display_name="Gemini Pro",
+            description="",
+            capacity=1,
+            model_number=3,
+        )
+
+        async def fake_stream(*args, **kwargs):
+            kwargs["session_state"]["title"] = "Streamed Title"
+            yield ModelOutput(
+                metadata=["c_stream", "r_stream"],
+                candidates=[Candidate(rcid="rc_stream", text="ok")],
+            )
+
+        with (
+            patch("gemini_webapi.components.chat_mixin.time.time", return_value=100.0),
+            patch.object(GeminiClient, "_generate_process_session", fake_stream),
+        ):
+            chunks = [chunk async for chunk in client.generate_content_stream("stream prompt")]
+
+        assert len(chunks) == 1
+        chats = await client.list_chats()
+        assert chats is not None
+        assert [chat.cid for chat in chats] == ["c_stream", "c_old"]
+        assert chats[0].title == "Streamed Title"
+        assert chats[0].timestamp == 100.0
+
+    async def test_early_stream_close_does_not_update_chat_cache(self):
+        client = GeminiClient()
+        client._running = True
+        client._recent_chats = [ChatInfo(cid="c_old", title="Old", timestamp=40.0)]
+        client._model_registry["gemini-pro"] = AvailableModel(
+            model_id="model-1",
+            model_name="gemini-pro",
+            display_name="Gemini Pro",
+            description="",
+            capacity=1,
+            model_number=3,
+        )
+
+        async def fake_stream(*args, **kwargs):
+            yield ModelOutput(
+                metadata=["c_new", "r_new"],
+                candidates=[Candidate(rcid="rc_new", text="ok")],
+            )
+
+        with patch.object(GeminiClient, "_generate_process_session", fake_stream):
+            stream = client.generate_content_stream("partial prompt")
+            async for _chunk in stream:
+                await stream.aclose()
+                break
+
+        chats = await client.list_chats()
+        assert [chat.cid for chat in chats or []] == ["c_old"]
+
     async def test_read_chat_restores_deep_research_plan(self):
         plan_payload = [
             "Research title",
@@ -474,7 +877,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         with patch.object(GeminiClient, "_batch_execute", batch):
             await client.delete_chat("c_drop")
 
-        assert [chat.cid for chat in client.list_chats() or []] == ["c_keep"]
+        assert [chat.cid for chat in await client.list_chats() or []] == ["c_keep"]
         calls = batch.await_args_list
         assert json.loads(calls[0].args[0][0].payload) == ["c_drop"]
         assert json.loads(calls[1].args[0][0].payload) == ["c_drop", [1, None, 0, 1]]
@@ -494,7 +897,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             else:
                 self.fail("delete_chat did not raise APIError")
 
-        assert [chat.cid for chat in client.list_chats() or []] == ["c_keep"]
+        assert [chat.cid for chat in await client.list_chats() or []] == ["c_keep"]
         assert batch.await_count == 1
 
     async def test_sync_activity_reads_the_heartbeat_refusal(self):

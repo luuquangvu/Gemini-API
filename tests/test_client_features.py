@@ -257,7 +257,7 @@ class TestGeminiClient(unittest.IsolatedAsyncioTestCase):
 
     @logger.catch(reraise=True)
     async def test_list_chats(self):
-        chats = self.geminiclient.list_chats()
+        chats = await self.geminiclient.list_chats(limit=50)
         if chats is None:
             self.skipTest("Chats list is None")
         assert isinstance(chats, list)
@@ -266,7 +266,7 @@ class TestGeminiClient(unittest.IsolatedAsyncioTestCase):
 
     @logger.catch(reraise=True)
     async def test_read_chat(self):
-        chats = self.geminiclient.list_chats()
+        chats = await self.geminiclient.list_chats(limit=50)
         if not chats:
             self.skipTest("No recent chats found to test read_chat.")
 

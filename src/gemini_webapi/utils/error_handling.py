@@ -31,6 +31,7 @@ _ERROR_CODE_BY_NAME = {
 }
 _ERROR_CODE_VALUES = frozenset(int(code) for code in ErrorCode)
 _DOMAIN_ERROR_CODES = _ERROR_CODE_VALUES | {8, 16, 401, 429}
+_QUOTA_ERROR_CODE_VALUES = frozenset(int(c) for c in QUOTA_ERROR_CODES)
 _RESET_TIME_KEYS = (
     "nextResetTime",
     "next_reset_time",
@@ -151,7 +152,7 @@ def _normalize_error_code(code: Any) -> int | str | None:
 
 
 def _is_quota_error(code: Any) -> bool:
-    return isinstance(code, int) and code in {int(c) for c in QUOTA_ERROR_CODES}
+    return isinstance(code, int) and code in _QUOTA_ERROR_CODE_VALUES
 
 
 def _raise_generation_error(
@@ -178,65 +179,75 @@ def _raise_generation_error(
         raise ModelInvalidError(message)
 
 
+def _handle_frame_error(error: dict[str, Any]) -> None:
+    code = error.get("code")
+    if code is None:
+        code = error.get("status")
+    message = str(error.get("message") or "")
+    details = error.get("details")
+    if not isinstance(details, list):
+        details = error.get("errorDetails")
+    reason = ""
+    code_name = ""
+    detail_message = ""
+    reset_time = _find_reset_time(error)
+    if isinstance(details, list):
+        for detail in details:
+            if isinstance(detail, dict):
+                reason = reason or str(detail.get("reason") or "")
+                if detail.get("code") is not None:
+                    code = detail.get("code")
+                code_name = str(detail.get("code") or code_name or "")
+                visible = detail.get("userVisibleErrorMessage") or detail.get("message")
+                if isinstance(visible, str) and visible.strip():
+                    detail_message = visible.strip()
+                parsed_reset = _find_reset_time(detail)
+                if parsed_reset is not None:
+                    reset_time = parsed_reset
+            elif isinstance(detail, list):
+                # JSON error detail shape used by batchexecute:
+                # ["type.googleapis.com/...BardErrorInfo", [code, null, msg]]
+                for nested in detail:
+                    if isinstance(nested, list) and nested:
+                        if isinstance(nested[0], (int, str)):
+                            code = nested[0]
+                            code_name = str(nested[0])
+                        if len(nested) > 2 and isinstance(nested[2], str):
+                            detail_message = nested[2]
+                parsed_reset = _find_reset_time(detail)
+                if parsed_reset is not None:
+                    reset_time = parsed_reset
+            elif isinstance(detail, str):
+                reason = reason or detail
+    for key in ("userVisibleErrorMessage", "message"):
+        value = error.get(key)
+        if isinstance(value, str) and value.strip() and not detail_message:
+            detail_message = value.strip()
+    text = detail_message or message or reason or "processSession request failed"
+    normalized_code = _normalize_error_code(code)
+    if normalized_code in (16, 401, int(ErrorCode.UNAUTHENTICATED)):
+        raise AuthError(f"processSession authentication failed: {text}")
+    if normalized_code in (8, 429, int(ErrorCode.RESOURCE_EXHAUSTED)):
+        raise TemporarilyBlockedError(f"processSession rate-limited: {text}")
+    _raise_generation_error(code, text, reset_time=reset_time, code_name=code_name)
+    raise APIError(f"processSession failed ({code}): {text}")
+
+
+def _raise_if_error_node(node: Any) -> None:
+    if isinstance(node, dict):
+        error = node.get("error")
+        if isinstance(error, dict):
+            _handle_frame_error(error)
+        for value in node.values():
+            _raise_if_error_node(value)
+    elif isinstance(node, list):
+        for item in node:
+            _raise_if_error_node(item)
+
+
 def raise_if_error(frame: Any) -> None:
     """Raise a typed error when a frame carries a WebChannel status error."""
-
-    def handle_error(error: dict[str, Any]) -> None:
-        code = error.get("code")
-        if code is None:
-            code = error.get("status")
-        message = str(error.get("message") or "")
-        details = error.get("details")
-        if not isinstance(details, list):
-            details = error.get("errorDetails")
-        reason = ""
-        code_name = ""
-        detail_message = ""
-        reset_time = _find_reset_time(error)
-        if isinstance(details, list):
-            for detail in details:
-                if isinstance(detail, dict):
-                    reason = reason or str(detail.get("reason") or "")
-                    if detail.get("code") is not None:
-                        code = detail.get("code")
-                    code_name = str(detail.get("code") or code_name or "")
-                    visible = detail.get("userVisibleErrorMessage") or detail.get("message")
-                    if isinstance(visible, str) and visible.strip():
-                        detail_message = visible.strip()
-                    parsed_reset = _find_reset_time(detail)
-                    if parsed_reset is not None:
-                        reset_time = parsed_reset
-                elif isinstance(detail, list):
-                    # JSON error detail shape used by batchexecute:
-                    # ["type.googleapis.com/...BardErrorInfo", [code, null, msg]]
-                    for nested in detail:
-                        if isinstance(nested, list) and nested:
-                            if isinstance(nested[0], (int, str)):
-                                code = nested[0]
-                                code_name = str(nested[0])
-                            if len(nested) > 2 and isinstance(nested[2], str):
-                                detail_message = nested[2]
-                    parsed_reset = _find_reset_time(detail)
-                    if parsed_reset is not None:
-                        reset_time = parsed_reset
-                elif isinstance(detail, str):
-                    reason = reason or detail
-        for key in ("userVisibleErrorMessage", "message"):
-            value = error.get(key)
-            if isinstance(value, str) and value.strip() and not detail_message:
-                detail_message = value.strip()
-        text = detail_message or message or reason or "processSession request failed"
-        normalized_code = _normalize_error_code(code)
-        if normalized_code in (16, 401, int(ErrorCode.UNAUTHENTICATED)):
-            raise AuthError(f"processSession authentication failed: {text}")
-        if normalized_code in (8, 429, int(ErrorCode.RESOURCE_EXHAUSTED)):
-            raise TemporarilyBlockedError(f"processSession rate-limited: {text}")
-        _raise_generation_error(code, text, reset_time=reset_time, code_name=code_name)
-        raise APIError(f"processSession failed ({code}): {text}")
-
-    for node in iter_nested(frame):
-        if isinstance(node, dict) and isinstance(node.get("error"), dict):
-            handle_error(node["error"])
+    _raise_if_error_node(frame)
 
 
 def _error_dict_has_domain_code(error: dict[str, Any]) -> bool:
@@ -382,9 +393,7 @@ def get_batchexecute_error(response_text: str, target_id: str) -> RpcErrorInfo |
         if part[1] != target_id:
             continue
         body = part[2] if len(part) > 2 else None
-        if body is not None:
-            return None
-        return parse_batchexecute_error(part)
+        return None if body is not None else parse_batchexecute_error(part)
     return None
 
 

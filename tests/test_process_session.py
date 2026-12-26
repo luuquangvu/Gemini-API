@@ -460,6 +460,30 @@ class TestProcessSessionParsing(unittest.TestCase):
         assert event.cid == "c_abc"
         assert event.conversation_token == "AwAAAAAAAAAQtok"
 
+    def test_title_generation_field_extracts_title(self):
+        payload = encode_message(
+            {
+                2: {
+                    7: {
+                        1: {
+                            4: {
+                                4: {
+                                    2: {1: "c_abc", 2: "r_def"},
+                                    11: {1: "Simple Addition Math"},
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+        event = _decode_frame([[11, [base64.b64encode(payload).decode()]]])
+
+        assert event is not None
+        assert event.cid == "c_abc"
+        assert event.title == "Simple Addition Math"
+
     def test_frame_five_extracts_text_and_model(self):
         payload = encode_message(
             {

@@ -133,6 +133,37 @@ class TestCLICookieFile(unittest.TestCase):
         }
         assert client_cls.call_args.kwargs["cookies"] == cookies
 
+    def test_list_limit_rejects_negative_values(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                build_parser().parse_args(
+                    ["--cookies-json", "cookies.json", "list", "--limit", "-1"]
+                )
+            except SystemExit:
+                return
+        raise AssertionError("negative list --limit should be rejected")
+
+    def test_list_limit_accepts_non_negative_values(self):
+        args = build_parser().parse_args(
+            ["--cookies-json", "cookies.json", "list", "--limit", "50", "--refresh"]
+        )
+        assert args.limit == 50
+        assert args.refresh is True
+
+    def test_list_all_option_is_accepted(self):
+        args = build_parser().parse_args(["--cookies-json", "cookies.json", "list", "--all"])
+        assert args.all is True
+
+    def test_list_all_and_limit_are_mutually_exclusive(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                build_parser().parse_args(
+                    ["--cookies-json", "cookies.json", "list", "--all", "--limit", "5"]
+                )
+            except SystemExit:
+                return
+        raise AssertionError("list --all and --limit should be mutually exclusive")
+
     def test_load_cookie_formats(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cookies.json"

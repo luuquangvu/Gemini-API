@@ -26,6 +26,13 @@ from .utils.logger import logger, set_log_level
 _DOWNLOAD_HOST_SUFFIXES = ("google.com", "googleusercontent.com", "googleapis.com", "gstatic.com")
 
 
+def _non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
+
+
 def _validated_download_url(url: str) -> str:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
@@ -562,7 +569,14 @@ async def cmd_models(args: argparse.Namespace) -> int:
 async def cmd_list(args: argparse.Namespace) -> int:
     client, file_cookies = await _init_client(args)
     try:
-        items = client.list_chats()
+        refresh = getattr(args, "refresh", False)
+        if getattr(args, "all", False):
+            items = await client.fetch_all_chats(refresh=refresh)
+        else:
+            items = await client.list_chats(
+                limit=getattr(args, "limit", None),
+                refresh=refresh,
+            )
         if not items:
             print("No chats found.")
             return 0
@@ -837,7 +851,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_research_get.add_argument("chat_id")
     p_research_get.add_argument("--output", default=None)
 
-    sub.add_parser("list", help="List chats")
+    p_list = sub.add_parser("list", help="List chats")
+    list_group = p_list.add_mutually_exclusive_group()
+    list_group.add_argument(
+        "--limit",
+        type=_non_negative_int,
+        default=None,
+        help="Load older pages until this many chats are available",
+    )
+    list_group.add_argument(
+        "--all",
+        action="store_true",
+        help="Load every page of chat history (like scrolling the sidebar to the bottom)",
+    )
+    p_list.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Reload the newest page from Gemini instead of using the startup cache",
+    )
 
     p_read = sub.add_parser("read", help="Read chat")
     p_read.add_argument("chat_id")
