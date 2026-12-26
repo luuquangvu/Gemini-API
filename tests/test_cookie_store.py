@@ -951,12 +951,9 @@ class TestSharedRotationSync(unittest.IsolatedAsyncioTestCase):
             session.cookies = jar
             session.get = AsyncMock(return_value=_rotation_page())
             session.post = AsyncMock(side_effect=CurlTimeout("rotation timed out"))
-            raised: CurlTimeout | None = None
-            try:
-                await rotate_1psidts(session, base_psid="psid")
-            except CurlTimeout as exc:
-                raised = exc
-            assert raised is not None
+            cookie, interval = await rotate_1psidts(session, base_psid="psid")
+            assert cookie == "stale-ts"
+            assert interval == 1200.0
 
             cache_file = get_cookies_cache_path(base_psid="psid")
             assert cache_file is not None
@@ -997,12 +994,9 @@ class TestSharedRotationSync(unittest.IsolatedAsyncioTestCase):
             session.post = AsyncMock(side_effect=fake_post)
             started_at = time.time()
 
-            raised: CurlTimeout | None = None
-            try:
-                await rotate_1psidts(session, base_psid="psid")
-            except CurlTimeout as exc:
-                raised = exc
-            assert raised is not None
+            cookie, interval = await rotate_1psidts(session, base_psid="psid")
+            assert cookie == "old-ts"
+            assert interval == 1200.0
             assert post_attempts == 1
             cache_file = get_cookies_cache_path(base_psid="psid")
             assert cache_file is not None

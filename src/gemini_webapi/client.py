@@ -18,7 +18,9 @@ from typing import Any, Optional
 from urllib.parse import urljoin, urlsplit
 
 import msgspec
+from curl_cffi.curl import CurlError
 from curl_cffi.requests import AsyncSession, BrowserTypeLiteral, Cookies, Response
+from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError
 from curl_cffi.requests.exceptions import ReadTimeout
 
 from .components import ChatMixin, ResearchMixin, SkillMixin
@@ -80,10 +82,12 @@ from .utils import (
     extract_deep_research_document,
     extract_deep_research_plan,
     extract_json_from_response,
+    extract_json_payload_from_response,
     get_access_token,
     get_delta_by_fp_len,
     get_nested_value,
     get_rich_content_field,
+    iter_nested,
     logger,
     parse_file_name,
     rotate_1psidts,
@@ -103,6 +107,11 @@ from .utils.cookie_store import (
     peek_shared_cookie_jar,
     release_shared_cookie_jar,
     wait_shared_cache_persist,
+)
+from .utils.error_handling import (
+    parse_batchexecute_error,
+    parse_batchexecute_executor_error,
+    raise_batchexecute_error,
 )
 from .utils.media_tools import (
     ResolvedFollowUp,
@@ -141,6 +150,80 @@ _USAGE_JS_ASSET_RE = re.compile(
 )
 _USAGE_ASSET_HOST_SUFFIXES = ("google.com", "gstatic.com")
 _MODEL_VERSION_PREFIX_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?-")
+
+
+def _usage_body_marks_unauthenticated(text: Any) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    try:
+        payload = extract_json_payload_from_response(text)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(payload, list):
+        return False
+    return any(
+        isinstance(item, dict)
+        and isinstance(item.get("error"), dict)
+        and item["error"].get("status") == "UNAUTHENTICATED"
+        for item in payload
+    )
+
+
+def _usage_rejection_reason(payload: Any) -> str | None:
+    for node in iter_nested(payload):
+        if isinstance(node, dict):
+            reason = node.get("rejectionReason")
+            if isinstance(reason, str):
+                return reason
+    return None
+
+
+def _usage_graphql_errors(payload: Any) -> list[dict[str, Any]]:
+    errors: list[dict[str, Any]] = []
+    for node in iter_nested(payload):
+        if not isinstance(node, dict):
+            continue
+        raw_errors = node.get("errors")
+        if isinstance(raw_errors, list):
+            errors.extend(item for item in raw_errors if isinstance(item, dict))
+    return errors
+
+
+def _format_graphql_errors(errors: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for error in errors:
+        message = error.get("message")
+        text = message if isinstance(message, str) and message.strip() else "GraphQL error"
+        extensions = error.get("extensions")
+        status = extensions.get("status") if isinstance(extensions, dict) else None
+        code = None
+        if isinstance(status, dict):
+            code = status.get("bardErrorCode") or status.get("code")
+            if isinstance(status.get("status"), str):
+                code = code or status.get("status")
+            details = status.get("details")
+            if isinstance(details, list):
+                for detail in details:
+                    if not isinstance(detail, dict):
+                        continue
+                    type_url = detail.get("@type")
+                    if isinstance(type_url, str) and type_url.endswith(
+                        "assistant.boq.bard.application.BardErrorInfo"
+                    ):
+                        code = detail.get("code") or code
+                    elif isinstance(type_url, str) and type_url.endswith("google.rpc.ErrorInfo"):
+                        metadata = detail.get("metadata")
+                        if isinstance(metadata, dict):
+                            code = metadata.get("bard_error_code") or metadata.get("reason") or code
+        if code is None and isinstance(extensions, dict):
+            code = extensions.get("bardErrorCode") or extensions.get("code")
+        if code is None:
+            code = error.get("code") or error.get("errorCode")
+        if code is not None and str(code) not in text:
+            text += f" (code {code})"
+        parts.append(text)
+    return "; ".join(parts)
+
 
 # Activity state sync (ESY5D [5]) runs on a ~5 minute heartbeat and throttles
 # activity-triggered syncs to at most one every 10 seconds.
@@ -970,33 +1053,40 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
             delay = interval + random.uniform(0, 1)
 
     def _parse_rpc_results(self, response_text: str, target_id: str) -> Iterator[Any]:
-        """Extract parts from a batch response and yield only those matching the target RPC ID."""
+        """Extract bodies from live ``wrb.fr`` parts matching ``target_id``."""
         try:
             response_json = extract_json_from_response(response_text)
-            for part in response_json:
-                if get_nested_value(part, [1]) != target_id:
-                    continue
+        except Exception as e:
+            if self.verbose:
+                logger.debug(f"Failed to extract JSON from response: {e}")
+            return
+        for part in response_json:
+            if not isinstance(part, list) or not part:
+                continue
+            if part[0] == "er":
+                if error := parse_batchexecute_executor_error(part):
+                    if error.is_unauthenticated:
+                        self.account_status = AccountStatus.UNAUTHENTICATED
+                    raise_batchexecute_error(error)
+                continue
+            if len(part) < 2 or part[0] != "wrb.fr":
+                continue
+            if get_nested_value(part, [1]) != target_id:
+                continue
 
-                # Check for server-side rejection (e.g., code 7 for permission denied)
-                reject_code = get_nested_value(part, [5, 0])
-                if reject_code == 7:
-                    self.account_status = AccountStatus.UNAUTHENTICATED
-                    logger.warning(
-                        f"RPC request {target_id} failed: Permission denied or unauthenticated."
-                    )
-                    break
-
-                part_body_str = get_nested_value(part, [2])
-                if not part_body_str:
-                    continue
-
+            part_body_str = get_nested_value(part, [2])
+            if part_body_str is not None:
                 try:
                     yield msgspec.json.decode(part_body_str)
                 except (msgspec.DecodeError, TypeError):
                     continue
-        except Exception as e:
-            if self.verbose:
-                logger.debug(f"Failed to extract JSON from response: {e}")
+                continue
+
+            error = parse_batchexecute_error(part)
+            if error is not None:
+                if error.is_unauthenticated:
+                    self.account_status = AccountStatus.UNAUTHENTICATED
+                raise_batchexecute_error(error)
 
     async def _init_rpc(self) -> None:
         """Send the initial RPC calls used during client initialization."""
@@ -1263,6 +1353,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         available through :attr:`usage_info`.
         """
         self._check_account_status(raise_error=True)
+        signature = await self._resolve_usage_query_signature()
         variables = msgspec.json.encode(_USAGE_QUERY_VARIABLES).decode("utf-8")
         headers = {
             **Headers.USAGE.value,
@@ -1285,40 +1376,71 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
                 for item in node:
                     collect_usage_info(item)
 
-        for attempt in range(2):
-            signature = await self._resolve_usage_query_signature()
-            response = await self._live_client.get(
-                graphql_url,
-                params={
-                    "query_signature": signature,
-                    "variables": variables,
-                },
-                headers=headers,
-            )
-            if response.status_code != 200:
+        response: Response | None = None
+        payload: Any = None
+        for attempt in range(3):
+            try:
+                response = await self._live_client.get(
+                    graphql_url,
+                    params={
+                        "query_signature": signature,
+                        "variables": variables,
+                    },
+                    headers=headers,
+                )
+            except (CurlConnectionError, CurlError, OSError) as exc:
+                if attempt < 2:
+                    await asyncio.sleep(0.15 * (2**attempt))
+                    continue
+                raise APIError(f"Failed to fetch usage info: {exc}") from exc
+
+            if not 200 <= response.status_code < 300:
                 if response.status_code == 401:
                     self._mark_unauthenticated()
                     raise AuthError(f"Failed to fetch usage info. Status: {response.status_code}")
-                if attempt == 0:
-                    await self._resolve_usage_query_signature(refresh=True)
-                    continue
+                if _usage_body_marks_unauthenticated(response.text):
+                    self._mark_unauthenticated()
+                    raise AuthError(f"Failed to fetch usage info. Status: {response.status_code}")
                 raise APIError(
                     f"Failed to fetch usage info. Status: {response.status_code}",
                     status_code=response.status_code,
                     response=response,
                 )
-            try:
-                payload = extract_json_from_response(response.text)
-            except (TypeError, ValueError) as exc:
-                raise APIError("Failed to fetch usage info. Invalid response JSON.") from exc
 
-            candidates = []
-            collect_usage_info(payload)
-            if candidates:
-                break
-            if attempt == 0:
-                await self._resolve_usage_query_signature(refresh=True)
-                continue
+            response_text = response.text if isinstance(response.text, str) else ""
+            if not response_text.strip():
+                raise APIError(
+                    "Failed to fetch usage info. Incomplete response body.", response=response
+                )
+            if _usage_body_marks_unauthenticated(response_text):
+                self._mark_unauthenticated()
+                raise AuthError(f"Failed to fetch usage info. Status: {response.status_code}")
+            try:
+                payload = extract_json_from_response(response_text)
+            except (TypeError, ValueError) as exc:
+                if attempt < 2:
+                    await asyncio.sleep(0.15 * (2**attempt))
+                    continue
+                raise APIError("Failed to fetch usage info. Invalid response JSON.") from exc
+            break
+
+        rejection_reason = _usage_rejection_reason(payload)
+        if rejection_reason is not None and rejection_reason != "OK":
+            raise APIError(
+                f"Failed to fetch usage info. Usage limits unavailable: {rejection_reason}",
+                response=response,
+            )
+
+        candidates = []
+        collect_usage_info(payload)
+        graphql_errors = _usage_graphql_errors(payload)
+        if not candidates:
+            if graphql_errors:
+                detail = _format_graphql_errors(graphql_errors)
+                raise APIError(
+                    f"Failed to fetch usage info. GraphQL errors: {detail}",
+                    response=response,
+                )
             raise APIError("Failed to fetch usage info. Unexpected response structure.")
 
         # The GraphQL response splits usage windows and credit balances into
@@ -2436,24 +2558,20 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         file_data = None
         if files:
-            try:
-                uploaded_urls = await asyncio.gather(
-                    *(
-                        upload_file(
-                            file,
-                            client=self._live_client,
-                            push_id=self.push_id,
-                            verbose=self.verbose,
-                            client_pctx=self.client_pctx,
-                            upload_base_url=self.upload_base_url,
-                            authuser=self.authuser,
-                        )
-                        for file in files
+            uploaded_urls = await asyncio.gather(
+                *(
+                    upload_file(
+                        file,
+                        client=self._live_client,
+                        push_id=self.push_id,
+                        verbose=self.verbose,
+                        client_pctx=self.client_pctx,
+                        upload_base_url=self.upload_base_url,
+                        authuser=self.authuser,
                     )
+                    for file in files
                 )
-            except AuthError:
-                self._mark_unauthenticated()
-                raise
+            )
             file_data = [
                 [[url], parse_file_name(file)]
                 for url, file in zip(uploaded_urls, files, strict=True)
@@ -2636,24 +2754,20 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         file_data = None
         if files:
-            try:
-                uploaded_urls = await asyncio.gather(
-                    *(
-                        upload_file(
-                            file,
-                            client=self._live_client,
-                            push_id=self.push_id,
-                            verbose=self.verbose,
-                            client_pctx=self.client_pctx,
-                            upload_base_url=self.upload_base_url,
-                            authuser=self.authuser,
-                        )
-                        for file in files
+            uploaded_urls = await asyncio.gather(
+                *(
+                    upload_file(
+                        file,
+                        client=self._live_client,
+                        push_id=self.push_id,
+                        verbose=self.verbose,
+                        client_pctx=self.client_pctx,
+                        upload_base_url=self.upload_base_url,
+                        authuser=self.authuser,
                     )
+                    for file in files
                 )
-            except AuthError:
-                self._mark_unauthenticated()
-                raise
+            )
             file_data = [
                 [[url], parse_file_name(file)]
                 for url, file in zip(uploaded_urls, files, strict=True)
@@ -3309,7 +3423,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
 
         try:
             params: dict[str, Any] = {
-                "rpcids": ",".join([p.rpcid for p in payloads]),
+                "rpcids": ",".join(dict.fromkeys(p.rpcid for p in payloads)),
                 "hl": self.language,
                 "_reqid": _reqid,
                 "rt": "c",
@@ -3368,7 +3482,7 @@ class GeminiClient(ChatMixin, SkillMixin, ResearchMixin):
         if self._initializing:
             close_on_error = False
 
-        if response.status_code != 200:
+        if not 200 <= response.status_code < 300:
             if response.status_code == 401:
                 self._mark_unauthenticated()
                 if close_on_error:

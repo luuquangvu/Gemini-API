@@ -21,11 +21,11 @@ from gemini_webapi.types import (
 from gemini_webapi.utils import (
     extract_deep_research_document,
     extract_deep_research_plan,
-    extract_json_from_response,
     get_nested_value,
     get_rich_content_field,
     logger,
 )
+from gemini_webapi.utils.error_handling import format_rpc_error_detail, get_batchexecute_error
 
 if TYPE_CHECKING:
     from curl_cffi.requests import Response
@@ -71,30 +71,9 @@ def _enrich_generated_images(generated_images: list[Any], conv_turn: Any) -> Non
 
 
 def _rpc_error_detail(response_text: str, target_id: str) -> str | None:
-    """Extract the server-side error message for a failed batchexecute RPC part."""
-    try:
-        parts = extract_json_from_response(response_text)
-    except Exception:
-        return None
-    for part in parts:
-        if get_nested_value(part, [1]) != target_id:
-            continue
-        code = get_nested_value(part, [5, 2, 0, 1, 0])
-        message = get_nested_value(part, [5, 2, 0, 1, 2])
-        if code is None:
-            code = get_nested_value(part, [5, 0])
-        if code is None and not message:
-            continue
-        if isinstance(message, str) and message:
-            detail = message
-        elif code == 7:
-            detail = "Permission denied or unauthenticated."
-        else:
-            detail = "Unknown RPC error"
-        if code is not None and str(code) not in detail:
-            detail += f" (code {code})"
-        return detail
-    return None
+    """Extract the structured server-side error for a failed batchexecute RPC part."""
+    error = get_batchexecute_error(response_text, target_id)
+    return format_rpc_error_detail(error) if error is not None else None
 
 
 class ChatMixin:
@@ -467,14 +446,21 @@ class ChatMixin:
                 ),
             ]
         )
-        bodies = list(self._parse_rpc_results(response.text, GRPC.GET_REMY_GOAL))
+        try:
+            bodies = list(self._parse_rpc_results(response.text, GRPC.GET_REMY_GOAL))
+        except APIError:
+            error = get_batchexecute_error(response.text, GRPC.GET_REMY_GOAL)
+            if error is not None and error.is_not_found:
+                return None
+            raise
         if bodies:
             raw = bodies[0]
             if isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], list):
                 raw = raw[0]
             return TaskGoal.from_rpc(raw)
         detail = _rpc_error_detail(response.text, GRPC.GET_REMY_GOAL)
-        if detail and "1005" in detail:
+        error = get_batchexecute_error(response.text, GRPC.GET_REMY_GOAL)
+        if error is not None and error.is_not_found:
             return None
         if detail:
             raise APIError(f"Failed to fetch goal for {cid!r}: {detail}", response=response)

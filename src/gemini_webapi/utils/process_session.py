@@ -22,24 +22,24 @@ import uuid
 from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from datetime import UTC, datetime
 from typing import Any
 
 import msgspec
 from curl_cffi.requests import AsyncSession, Response
 
-from gemini_webapi.constants import QUOTA_ERROR_CODES, ErrorCode, Headers
+from gemini_webapi.constants import Headers
 from gemini_webapi.exceptions import (
     APIError,
     AuthError,
-    ModelInvalidError,
     TemporarilyBlockedError,
-    UsageLimitExceededError,
-    format_recovery_time,
 )
 from gemini_webapi.types.availablemodel import AvailableModel
 from gemini_webapi.types.media import MediaTool
 from gemini_webapi.types.thinking import thinking_level_field
+from gemini_webapi.utils.error_handling import (
+    raise_if_error,
+    raise_response_body_error,
+)
 from gemini_webapi.utils.logger import logger
 from gemini_webapi.utils.media_tools import ResolvedFollowUp, ResolvedMediaSelection
 from gemini_webapi.utils.model_header import (
@@ -800,7 +800,7 @@ class ProcessSessionClient:
                     if self.verbose:
                         logger.debug(f"processSession parsed frames: {len(frames)}")
                     for frame in frames:
-                        _raise_if_error(frame)
+                        raise_if_error(frame)
                         if _frame_closes(frame):
                             await self._finish_stream()
                             return
@@ -922,120 +922,16 @@ def _max_array_id(node: Any) -> int | None:
     return highest
 
 
-_ERROR_CODE_BY_NAME = {name: int(code) for name, code in ErrorCode.__members__.items()}
-_RESET_TIME_KEYS = (
-    "nextResetTime",
-    "next_reset_time",
-    "nextResetTimestamp",
-    "resetTime",
-    "reset_time",
-    "quotaResetTime",
-)
-
-
-def _parse_reset_time(value: Any) -> Any:
-    """Parse a server next-reset timestamp into an aware UTC datetime."""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        seconds = float(value)
-        if seconds > 1e12:  # milliseconds
-            seconds /= 1000.0
-        try:
-            return datetime.fromtimestamp(seconds, tz=UTC)
-        except (OverflowError, OSError, ValueError):
-            return value
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        iso = f"{text[:-1]}+00:00" if text.endswith("Z") else text
-        try:
-            parsed = datetime.fromisoformat(iso)
-            return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-        except ValueError:
-            try:
-                return _parse_reset_time(float(text))
-            except ValueError:
-                return text
-    if isinstance(value, dict):
-        if "seconds" in value:
-            seconds = float(value.get("seconds") or 0)
-            nanos = float(value.get("nanos") or 0)
-            return datetime.fromtimestamp(seconds + nanos / 1e9, tz=UTC)
-        for key in _RESET_TIME_KEYS:
-            if key in value:
-                parsed = _parse_reset_time(value[key])
-                if parsed is not None:
-                    return parsed
-    return None
-
-
-def _find_reset_time(node: Any) -> Any:
-    """Find a next-reset timestamp anywhere in an error detail payload."""
-    if isinstance(node, dict):
-        for key in _RESET_TIME_KEYS:
-            if key in node:
-                parsed = _parse_reset_time(node[key])
-                if parsed is not None:
-                    return parsed
-        # Error details may wrap the timestamp under the DailyLimitReachedErrorInfo
-        # extension key(s): bardErrorInfoExtension / [assistant...extension].
-        for key, value in node.items():
-            if isinstance(value, (dict, list)) or (
-                isinstance(value, str)
-                and ("extension" in key.lower() or "DailyLimitReached" in key)
-            ):
-                parsed = _find_reset_time(value)
-                if parsed is not None:
-                    return parsed
-    elif isinstance(node, list):
-        for item in node:
-            parsed = _find_reset_time(item)
-            if parsed is not None:
-                return parsed
-    return None
-
-
-def _normalize_error_code(code: Any) -> int | str | None:
-    if isinstance(code, bool):
-        return None
-    if isinstance(code, int):
-        return code
-    if isinstance(code, str):
-        text = code.strip()
-        if not text:
-            return None
-        if text in _ERROR_CODE_BY_NAME:
-            return _ERROR_CODE_BY_NAME[text]
-        return int(text) if text.isdigit() else text
-    return None
-
-
-def _is_quota_error(code: Any, message: str) -> bool:
-    if isinstance(code, int) and code in {int(c) for c in QUOTA_ERROR_CODES}:
-        return True
-    if isinstance(code, str):
-        upper = code.upper()
-        if "QUOTA" in upper or "LIMIT_REACHED" in upper or "USAGE_LIMIT" in upper:
-            return True
-    lowered = message.lower()
-    return any(
-        phrase in lowered
-        for phrase in (
-            "usage limit",
-            "quota exceeded",
-            "out of quota",
-            "limit reached",
-            "quota limit",
-        )
-    )
-
-
 def _raise_for_status(response: Response, action: str) -> None:
     """Translate a non-200 processSession HTTP response into a typed error."""
     if response.status_code == 200:
         return
+    raise_response_body_error(response)
+    if response.status_code == 429:
+        raise TemporarilyBlockedError(
+            f"processSession {action} rate-limited (HTTP 429); "
+            "your IP may be temporarily blocked by Google."
+        )
     if response.status_code == 401:
         raise AuthError(
             f"processSession authentication failed: {action} (status {response.status_code})"
@@ -1045,103 +941,6 @@ def _raise_for_status(response: Response, action: str) -> None:
         status_code=response.status_code,
         response=response,
     )
-
-
-def _raise_generation_error(
-    code: Any, message: str, *, reset_time: Any = None, code_name: str = ""
-) -> None:
-    """Map known generation error codes/reasons to typed exceptions."""
-    normalized_code = _normalize_error_code(code)
-    if _is_quota_error(normalized_code, message):
-        recovery = format_recovery_time(reset_time)
-        code_label = code_name or (
-            ErrorCode(normalized_code).name
-            if isinstance(normalized_code, int) and normalized_code in ErrorCode._value2member_map_
-            else str(normalized_code)
-        )
-        logger.error(
-            f"Usage limit exceeded ({code_label}): {message}"
-            + (f" | Recovery time: {recovery}" if recovery else " | Recovery time: unknown")
-        )
-        raise UsageLimitExceededError(message, code=normalized_code, reset_time=reset_time)
-    if isinstance(normalized_code, int):
-        if normalized_code in (ErrorCode.MODEL_INCONSISTENT, ErrorCode.MODEL_HEADER_INVALID):
-            raise ModelInvalidError(message)
-        if normalized_code == ErrorCode.IP_TEMPORARILY_BLOCKED:
-            raise TemporarilyBlockedError(message)
-        if normalized_code == ErrorCode.TEMPORARY_ERROR_1013:
-            raise APIError(message)
-    lowered = message.lower()
-    if "temporarily blocked" in lowered or "rate limit" in lowered:
-        raise TemporarilyBlockedError(message)
-    if "model is inconsistent" in lowered or ("model header" in lowered and "invalid" in lowered):
-        raise ModelInvalidError(message)
-
-
-def _raise_if_error(frame: Any) -> None:
-    """Raise a typed error when a frame carries a WebChannel status error."""
-
-    def handle_error(error: dict[str, Any]) -> None:
-        code = error.get("code")
-        message = str(error.get("message") or "")
-        details = error.get("details")
-        if not isinstance(details, list):
-            details = error.get("errorDetails")
-        reason = ""
-        code_name = ""
-        detail_message = ""
-        reset_time = _find_reset_time(error)
-        if isinstance(details, list):
-            for detail in details:
-                if isinstance(detail, dict):
-                    reason = reason or str(detail.get("reason") or "")
-                    if detail.get("code") is not None:
-                        code = detail.get("code")
-                    code_name = str(detail.get("code") or code_name or "")
-                    visible = detail.get("userVisibleErrorMessage") or detail.get("message")
-                    if isinstance(visible, str) and visible.strip():
-                        detail_message = visible.strip()
-                    parsed_reset = _find_reset_time(detail)
-                    if parsed_reset is not None:
-                        reset_time = parsed_reset
-                elif isinstance(detail, list):
-                    # JSON error detail shape used by batchexecute:
-                    # ["type.googleapis.com/...BardErrorInfo", [code, null, msg]]
-                    for nested in detail:
-                        if isinstance(nested, list) and nested:
-                            if isinstance(nested[0], (int, str)):
-                                code = nested[0]
-                                code_name = str(nested[0])
-                            if len(nested) > 2 and isinstance(nested[2], str):
-                                detail_message = nested[2]
-                    parsed_reset = _find_reset_time(detail)
-                    if parsed_reset is not None:
-                        reset_time = parsed_reset
-                elif isinstance(detail, str):
-                    reason = reason or detail
-        for key in ("userVisibleErrorMessage", "message"):
-            value = error.get(key)
-            if isinstance(value, str) and value.strip() and not detail_message:
-                detail_message = value.strip()
-        text = detail_message or message or reason or "processSession request failed"
-        normalized_code = _normalize_error_code(code)
-        if normalized_code == 401:
-            raise AuthError(f"processSession authentication failed: {text}")
-        _raise_generation_error(code, text, reset_time=reset_time, code_name=code_name)
-        raise APIError(f"processSession failed ({code}): {text}")
-
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            error = node.get("error")
-            if isinstance(error, dict):
-                handle_error(error)
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
-
-    walk(frame)
 
 
 def _frame_closes(frame: Any) -> bool:

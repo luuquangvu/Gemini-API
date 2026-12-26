@@ -571,6 +571,7 @@ async def rotate_1psidts(
             await asyncio.sleep(random.uniform(0, 1))
 
         before_cookie_state = _cookie_state_map(client.cookies)
+        previous_cookie_values = _current_cookie_values(client.cookies)
         headers = {
             **Headers.ROTATE_COOKIES.value,
             "Referer": context.page_url,
@@ -591,29 +592,24 @@ async def rotate_1psidts(
                 logger.debug(
                     f"HTTP Request: POST {rotate_url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
                 )
-            if response.status_code == 401:
-                _remove_cache_file(path, verbose=verbose)
-                raise AuthError(f"Cookie rotation failed with status {response.status_code}")
             # Parse ``identity.hfcr`` from the body regardless of HTTP status (including
-            # 429) and use it as the next delay. Only a non-200 response without a
-            # parseable interval, or a network failure, falls into the exponential
-            # backoff branch below.
+            # 429) and use it as the next delay. A response without a parseable interval
+            # and network failures enter the silent exponential backoff branch below,
+            # matching the live page's cookie-rotation error handling.
             rotation_interval = _parse_rotation_interval(getattr(response, "text", None))
             if rotation_interval is None:
-                response.raise_for_status()
-        except AuthError:
-            raise
+                raise ValueError("Cookie rotation response did not contain a rotation interval.")
         except Exception:
             failed_interval = max(60.0, current_interval * 2)
             with contextlib.suppress(OSError):
                 _save_cookies_unlocked(
                     client.cookies,
                     path,
-                    previous=_current_cookie_values(client.cookies),
+                    previous=previous_cookie_values,
                     rotation_interval=failed_interval,
                     next_rotation_at=time.time() + failed_interval,
                 )
-            raise
+            return extract_cookie_value(client.cookies, COOKIE_1PSIDTS), failed_interval
 
         effective_interval = rotation_interval or current_interval
         changed_keys = _changed_cookie_keys(before_cookie_state, client.cookies)

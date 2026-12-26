@@ -7,7 +7,6 @@ registers or updates it through ``batchexecute``.
 Payloads are the JSPB JSON arrays the frontend sends through ``batchexecute``.
 """
 
-import contextlib
 import io
 import re
 import unicodedata
@@ -18,9 +17,10 @@ from urllib.parse import urljoin, urlsplit
 import msgspec
 
 from gemini_webapi.constants import GRPC, Endpoint, Headers
-from gemini_webapi.exceptions import APIError, AuthError
+from gemini_webapi.exceptions import APIError
 from gemini_webapi.types import RPCData, Skill, SkillJar
-from gemini_webapi.utils import extract_json_from_response, get_nested_value
+from gemini_webapi.utils import get_nested_value
+from gemini_webapi.utils.error_handling import format_rpc_error_detail, get_batchexecute_error
 from gemini_webapi.utils.urls import with_authuser_query
 
 if TYPE_CHECKING:
@@ -265,11 +265,6 @@ class SkillMixin:
             },
         )
         if start.status_code != 200:
-            if start.status_code == 401:
-                self._mark_unauthenticated()
-                raise AuthError(
-                    f"Skill upload authentication failed with status {start.status_code}"
-                )
             raise APIError(
                 f"Skill upload start failed with status {start.status_code}",
                 status_code=start.status_code,
@@ -292,11 +287,6 @@ class SkillMixin:
             data=archive,
         )
         if finalize.status_code != 200:
-            if finalize.status_code == 401:
-                self._mark_unauthenticated()
-                raise AuthError(
-                    f"Skill archive upload authentication failed with status {finalize.status_code}"
-                )
             raise APIError(
                 f"Skill archive upload failed with status {finalize.status_code}",
                 status_code=finalize.status_code,
@@ -328,19 +318,8 @@ class SkillMixin:
         for body in self._parse_rpc_results(response.text, GRPC.CREATE_OR_UPDATE_SKILL):
             if resolved := _extract_skill_id(body):
                 return resolved
-        error_code = None
-        error_message = None
-        with contextlib.suppress(Exception):
-            for part in extract_json_from_response(response.text):
-                if get_nested_value(part, [1]) != GRPC.CREATE_OR_UPDATE_SKILL:
-                    continue
-                error_code = get_nested_value(part, [5, 2, 0, 1, 0])
-                error_message = get_nested_value(part, [5, 2, 0, 1, 2])
-                if error_message:
-                    break
-        detail = f": {error_message}" if error_message else ""
-        if error_code is not None:
-            detail += f" (code {error_code})"
+        error = get_batchexecute_error(response.text, GRPC.CREATE_OR_UPDATE_SKILL)
+        detail = f": {format_rpc_error_detail(error)}" if error is not None else ""
         raise APIError(
             f"Failed to create or update skill{detail}",
             response=response,

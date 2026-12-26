@@ -6,7 +6,7 @@ import hashlib
 import json
 import unittest
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from curl_cffi.requests import AsyncSession, Cookies, Response
 
@@ -15,12 +15,14 @@ from gemini_webapi.constants import AccountStatus, Endpoint
 from gemini_webapi.exceptions import (
     APIError,
     AuthError,
+    ModelInvalidError,
     TemporarilyBlockedError,
     UsageLimitExceededError,
 )
 from gemini_webapi.types.availablemodel import AvailableModel
 from gemini_webapi.types.followup import FollowUpSuggestion
 from gemini_webapi.types.thinking import ThinkingLevel, thinking_level_field
+from gemini_webapi.utils.error_handling import parse_reset_time, raise_if_error
 from gemini_webapi.utils.media_tools import resolve_follow_up, resolve_media_selection
 from gemini_webapi.utils.model_header import (
     CLIENT_CAPABILITIES,
@@ -37,9 +39,7 @@ from gemini_webapi.utils.process_session import (
     _decode_frame,
     _extract_sid,
     _extract_task_progress,
-    _parse_reset_time,
     _raise_for_status,
-    _raise_if_error,
 )
 from gemini_webapi.utils.protobuf import encode_message, get_path, get_string, parse_message
 
@@ -917,49 +917,200 @@ class TestLiveUsageInfo(unittest.IsolatedAsyncioTestCase):
         assert raised is not None
         assert session.get.await_count == 1
 
-    async def test_fetch_usage_info_refreshes_changed_signature(self):
+    async def test_fetch_usage_info_http_errors_do_not_refresh_signature(self):
+        for status_code in (400, 403, 429, 500):
+            client = GeminiClient()
+            client._usage_query_signature = _USAGE_TEST_SIGNATURE
+            session = MagicMock(spec=AsyncSession)
+            session.get = AsyncMock(return_value=_usage_response(status_code, "error"))
+            client.client = session
+            raised: APIError | None = None
+            try:
+                await client.fetch_usage_info()
+            except APIError as exc:
+                raised = exc
+
+            assert raised is not None
+            assert raised.status_code == status_code
+            assert session.get.await_count == 1
+            assert client.account_status == AccountStatus.AVAILABLE
+
+    async def test_fetch_usage_info_auth_shaped_body_marks_unauthenticated(self):
+        for status_code in (403, 429):
+            body = json.dumps([{"error": {"status": "UNAUTHENTICATED"}}])
+            client = GeminiClient()
+            client._usage_query_signature = _USAGE_TEST_SIGNATURE
+            session = MagicMock(spec=AsyncSession)
+            session.get = AsyncMock(return_value=_usage_response(status_code, body))
+            client.client = session
+            raised: AuthError | None = None
+            try:
+                await client.fetch_usage_info()
+            except AuthError as exc:
+                raised = exc
+
+            assert raised is not None
+            assert client.account_status == AccountStatus.UNAUTHENTICATED
+            assert session.get.await_count == 1
+
+    async def test_fetch_usage_info_top_level_auth_object_does_not_mark(self):
+        body = json.dumps({"error": {"status": "UNAUTHENTICATED"}})
         client = GeminiClient()
-        old_signature = "2/OldSignatureAbCdEfGhIjKlMnOpQrStUv="
-        page_calls = 0
-        graphql_calls = 0
-
-        async def fake_get(url: str, **kwargs: Any) -> MagicMock:
-            nonlocal page_calls, graphql_calls
-            if url == Endpoint.USAGE_PAGE:
-                page_calls += 1
-                return _usage_response(200, _USAGE_TEST_PAGE_HTML)
-            if url == _USAGE_TEST_JS_URL:
-                signature = old_signature if page_calls == 1 else _USAGE_TEST_SIGNATURE
-                bundle = (
-                    "params:{id:`"
-                    f"{signature}"
-                    "`,metadata:{},name:`UsagePageQuery`,operationKind:`query`,"
-                    "text:null}"
-                )
-                return _usage_response(200, bundle)
-            if url == Endpoint.GRAPHQL_USAGE:
-                graphql_calls += 1
-                if graphql_calls == 1:
-                    return _usage_response(400, "stale query signature")
-                return _usage_response(200, _usage_payload())
-            raise AssertionError(f"unexpected URL: {url}")
-
+        client._usage_query_signature = _USAGE_TEST_SIGNATURE
         session = MagicMock(spec=AsyncSession)
-        session.get = AsyncMock(side_effect=fake_get)
+        session.get = AsyncMock(return_value=_usage_response(403, body))
+        client.client = session
+        raised: APIError | None = None
+        try:
+            await client.fetch_usage_info()
+        except APIError as exc:
+            raised = exc
+
+        assert raised is not None
+        assert raised.status_code == 403
+        assert client.account_status == AccountStatus.AVAILABLE
+
+    async def test_fetch_usage_info_http_200_auth_body_marks_unauthenticated(self):
+        body = json.dumps([{"error": {"status": "UNAUTHENTICATED"}}])
+        client = GeminiClient()
+        client._usage_query_signature = _USAGE_TEST_SIGNATURE
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(return_value=_usage_response(200, body))
+        client.client = session
+        raised: AuthError | None = None
+        try:
+            await client.fetch_usage_info()
+        except AuthError as exc:
+            raised = exc
+
+        assert raised is not None
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+        assert session.get.await_count == 1
+
+    async def test_fetch_usage_info_graphql_errors_raise_without_refresh(self):
+        client = GeminiClient()
+        client._usage_query_signature = _USAGE_TEST_SIGNATURE
+        payload = json.dumps(
+            [
+                {
+                    "errors": [
+                        {
+                            "message": "Usage query failed",
+                            "extensions": {
+                                "status": {"code": 1008, "status": "RESOURCE_EXHAUSTED"}
+                            },
+                        }
+                    ]
+                }
+            ]
+        )
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(return_value=_usage_response(200, payload))
+        client.client = session
+        raised: APIError | None = None
+        try:
+            await client.fetch_usage_info()
+        except APIError as exc:
+            raised = exc
+
+        assert raised is not None
+        assert "Usage query failed" in str(raised)
+        assert "1008" in str(raised)
+        assert session.get.await_count == 1
+
+    async def test_fetch_usage_info_partial_data_with_graphql_errors_is_used(self):
+        client = GeminiClient()
+        client._usage_query_signature = _USAGE_TEST_SIGNATURE
+        payload = json.loads(_usage_payload())
+        payload.append({"errors": [{"message": "partial warning"}]})
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(return_value=_usage_response(200, json.dumps(payload)))
         client.client = session
 
         usage = await client.fetch_usage_info()
 
         assert usage["subscription_tier"] == "TIER1"
-        assert page_calls == 2
-        graphql_calls_list = [
-            call for call in session.get.await_args_list if call.args[0] == Endpoint.GRAPHQL_USAGE
-        ]
-        assert len(graphql_calls_list) == 2
-        assert [call.kwargs["params"]["query_signature"] for call in graphql_calls_list] == [
-            old_signature,
-            _USAGE_TEST_SIGNATURE,
-        ]
+        assert session.get.await_count == 1
+
+    async def test_fetch_usage_info_rejection_reason_is_surfaced(self):
+        client = GeminiClient()
+        client._usage_query_signature = _USAGE_TEST_SIGNATURE
+        payload = json.dumps([{"data": {"viewer": {"status": {"rejectionReason": "UNAVAILABLE"}}}}])
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(return_value=_usage_response(200, payload))
+        client.client = session
+        raised: APIError | None = None
+        try:
+            await client.fetch_usage_info()
+        except APIError as exc:
+            raised = exc
+
+        assert raised is not None
+        assert "UNAVAILABLE" in str(raised)
+        assert session.get.await_count == 1
+
+    async def test_fetch_usage_info_rejection_reason_skips_null_payloads(self):
+        client = GeminiClient()
+        client._usage_query_signature = _USAGE_TEST_SIGNATURE
+        payload = json.dumps(
+            [
+                {"data": {"viewer": {"status": {"rejectionReason": None}}}},
+                {"data": {"viewer": {"status": {"rejectionReason": "UNAVAILABLE"}}}},
+            ]
+        )
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(return_value=_usage_response(200, payload))
+        client.client = session
+        raised: APIError | None = None
+        try:
+            await client.fetch_usage_info()
+        except APIError as exc:
+            raised = exc
+
+        assert raised is not None
+        assert "UNAVAILABLE" in str(raised)
+        assert session.get.await_count == 1
+
+    async def test_fetch_usage_info_retries_transport_errors_with_live_delays(self):
+        client = GeminiClient()
+        client._usage_query_signature = _USAGE_TEST_SIGNATURE
+        calls = 0
+        sleeps: list[float] = []
+
+        async def fake_get(url: str, **kwargs: Any) -> MagicMock:
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                raise OSError("network down")
+            return _usage_response(200, _usage_payload())
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(side_effect=fake_get)
+        client.client = session
+        with patch("gemini_webapi.client.asyncio.sleep", side_effect=fake_sleep):
+            usage = await client.fetch_usage_info()
+
+        assert usage["subscription_tier"] == "TIER1"
+        assert calls == 3
+        assert sleeps == [0.15, 0.3]
+
+    async def test_fetch_usage_info_incomplete_body_is_not_retried(self):
+        client = GeminiClient()
+        client._usage_query_signature = _USAGE_TEST_SIGNATURE
+        session = MagicMock(spec=AsyncSession)
+        session.get = AsyncMock(return_value=_usage_response(200, ""))
+        client.client = session
+        raised: APIError | None = None
+        try:
+            await client.fetch_usage_info()
+        except APIError as exc:
+            raised = exc
+
+        assert raised is not None
+        assert session.get.await_count == 1
 
 
 class TestProcessSessionAuth(unittest.TestCase):
@@ -1102,6 +1253,98 @@ class TestProcessSessionAuth(unittest.TestCase):
             assert raised is not None
             assert "authentication failed" in str(raised)
             assert str(status_code) in str(raised)
+
+    def test_http_429_raises_temporarily_blocked(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 429
+        raised: TemporarilyBlockedError | None = None
+        try:
+            _raise_for_status(response, "stream failed")
+        except TemporarilyBlockedError as exc:
+            raised = exc
+        assert raised is not None
+        assert "429" in str(raised)
+
+    def test_http_429_with_quota_body_uses_body_code(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 429
+        response.text = json.dumps(
+            {
+                "error": {
+                    "code": 8,
+                    "message": "Resource exhausted",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",
+                            "code": 1030,
+                            "userVisibleErrorMessage": "Hạn mức đã hết",
+                            "nextResetTime": "2026-12-17T06:35:48Z",
+                        }
+                    ],
+                }
+            }
+        )
+        raised: UsageLimitExceededError | None = None
+        try:
+            _raise_for_status(response, "stream failed")
+        except UsageLimitExceededError as exc:
+            raised = exc
+        assert raised is not None
+        assert raised.code == 1030
+        assert raised.reset_time is not None
+
+    def test_http_429_with_model_error_body_uses_body_code(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 429
+        response.text = json.dumps(
+            {
+                "error": {
+                    "code": 429,
+                    "details": [
+                        {
+                            "code": 1052,
+                            "message": "Model header invalid",
+                        }
+                    ],
+                }
+            }
+        )
+        raised: ModelInvalidError | None = None
+        try:
+            _raise_for_status(response, "stream failed")
+        except ModelInvalidError as exc:
+            raised = exc
+        assert raised is not None
+
+    def test_http_429_with_generic_body_code_stays_temporarily_blocked(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 429
+        response.text = json.dumps({"error": {"code": 8, "message": "Resource exhausted"}})
+        raised: TemporarilyBlockedError | None = None
+        try:
+            _raise_for_status(response, "stream failed")
+        except TemporarilyBlockedError as exc:
+            raised = exc
+        assert raised is not None
+
+    def test_http_429_with_named_resource_exhausted_body_stays_temporarily_blocked(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 429
+        response.text = json.dumps(
+            {
+                "error": {
+                    "code": 8,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Resource exhausted",
+                }
+            }
+        )
+        raised: TemporarilyBlockedError | None = None
+        try:
+            _raise_for_status(response, "stream failed")
+        except TemporarilyBlockedError as exc:
+            raised = exc
+        assert raised is not None
 
     def test_non_auth_http_failures_remain_api_error(self):
         for status_code in (403, 500):
@@ -2100,7 +2343,7 @@ class TestUsageLimitErrors(unittest.TestCase):
         }
         raised: UsageLimitExceededError | None = None
         try:
-            _raise_if_error(frame)
+            raise_if_error(frame)
         except UsageLimitExceededError as exc:
             raised = exc
         assert raised is not None
@@ -2124,21 +2367,65 @@ class TestUsageLimitErrors(unittest.TestCase):
         }
         raised: UsageLimitExceededError | None = None
         try:
-            _raise_if_error(frame)
+            raise_if_error(frame)
         except UsageLimitExceededError as exc:
             raised = exc
         assert raised is not None
         assert raised.code == 1037
         assert raised.reset_time is not None
 
-    def test_ip_block_is_not_classified_as_quota(self):
+    def test_location_block_is_not_classified_by_legacy_message(self):
         frame = {"error": {"code": 1060, "message": "IP temporarily blocked"}}
         try:
-            _raise_if_error(frame)
+            raise_if_error(frame)
+        except APIError:
+            pass
+        else:
+            raise AssertionError("expected APIError")
+
+    def test_error_code_429_raises_temporarily_blocked(self):
+        frame = {"error": {"code": 429, "message": "Đã đạt giới hạn"}}
+        try:
+            raise_if_error(frame)
         except TemporarilyBlockedError:
             pass
         else:
             raise AssertionError("expected TemporarilyBlockedError")
+
+    def test_auth_error_code_variants_raise_auth_error(self):
+        frames = (
+            {"error": {"code": 16, "message": "unauthenticated"}},
+            {"error": {"code": 1016, "message": "unauthenticated"}},
+            {"error": {"code": "UNAUTHENTICATED", "message": "unauthenticated"}},
+            {"error": {"status": "UNAUTHENTICATED", "message": "unauthenticated"}},
+        )
+        for frame in frames:
+            raised: AuthError | None = None
+            try:
+                raise_if_error(frame)
+            except AuthError as exc:
+                raised = exc
+            assert raised is not None
+
+    def test_http_auth_shaped_error_body_raises_auth_error(self):
+        response = MagicMock(spec=Response)
+        response.status_code = 403
+        response.text = json.dumps([{"error": {"status": "UNAUTHENTICATED"}}])
+        raised: AuthError | None = None
+        try:
+            _raise_for_status(response, "stream failed")
+        except AuthError as exc:
+            raised = exc
+        assert raised is not None
+
+    def test_unknown_error_code_ignores_localized_message(self):
+        frame = {"error": {"code": 9999, "message": "usage limit reached"}}
+        try:
+            raise_if_error(frame)
+        except APIError:
+            pass
+        else:
+            raise AssertionError("expected APIError")
 
     def test_auth_error_frames_raise_auth_error(self):
         frames = (
@@ -2148,7 +2435,7 @@ class TestUsageLimitErrors(unittest.TestCase):
         for frame in frames:
             raised: AuthError | None = None
             try:
-                _raise_if_error(frame)
+                raise_if_error(frame)
             except AuthError as exc:
                 raised = exc
             assert raised is not None
@@ -2167,7 +2454,7 @@ class TestUsageLimitErrors(unittest.TestCase):
         for frame in frames:
             raised: APIError | None = None
             try:
-                _raise_if_error(frame)
+                raise_if_error(frame)
             except AuthError:
                 raise AssertionError(f"unexpected AuthError for {frame}") from None
             except APIError as exc:
@@ -2175,10 +2462,10 @@ class TestUsageLimitErrors(unittest.TestCase):
             assert raised is not None
 
     def test_reset_time_parsing_handles_iso_json_and_epoch(self):
-        assert _parse_reset_time("2026-12-17T06:35:48Z").year == 2026
-        assert _parse_reset_time({"seconds": 100, "nanos": 0}).timestamp() == 100
-        assert _parse_reset_time(100_000).timestamp() == 100_000
-        assert _parse_reset_time("not-a-date") == "not-a-date"
+        assert parse_reset_time("2026-12-17T06:35:48Z").year == 2026
+        assert parse_reset_time({"seconds": 100, "nanos": 0}).timestamp() == 100
+        assert parse_reset_time(100_000).timestamp() == 100_000
+        assert parse_reset_time("not-a-date") == "not-a-date"
 
 
 class TestImageActionPayloads(unittest.TestCase):

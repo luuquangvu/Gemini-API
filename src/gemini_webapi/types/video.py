@@ -4,6 +4,7 @@ import mimetypes
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from curl_cffi import CurlFollow, CurlHttpVersion
 from curl_cffi.requests import AsyncSession
@@ -12,6 +13,21 @@ from pydantic import BaseModel, ConfigDict
 
 from gemini_webapi.constants import BROWSER_TYPE, Headers, format_http_version
 from gemini_webapi.utils import logger
+
+_MEDIA_POLL_INTERVAL = 8.0
+_MEDIA_POLL_MAX_ATTEMPTS = 16
+_MEDIA_URL_FOLLOW_LIMIT = 5
+
+
+def _with_alr_yes(url: str) -> str:
+    parts = urlsplit(url)
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if key != "alr"
+    ]
+    query.append(("alr", "yes"))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
 class Video(BaseModel):
@@ -109,7 +125,9 @@ class Video(BaseModel):
         self, req_client: AsyncSession, path_obj: Path, filename: str, verbose: bool
     ) -> dict[str, str | None]:
         """Base implementation: simple download."""
-        path = await self._download_file(req_client, self.url, path_obj, filename, ".mp4", verbose)
+        path = await self._download_until_ready(
+            req_client, self.url, path_obj, filename, ".mp4", verbose, label="Video"
+        )
         return {"video": path, "video_thumbnail": None}
 
     @staticmethod
@@ -120,33 +138,81 @@ class Video(BaseModel):
         filename: str,
         default_ext: str = ".mp4",
         verbose: bool = False,
+        *,
+        add_alr: bool = False,
     ) -> str | None:
-        """Internal helper to download a file and determine its extension."""
-        response = await req_client.get(url, headers=Headers.REFERER.value)
-        if verbose:
-            logger.debug(
-                f"HTTP Request: GET {url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
-            )
+        """Download a file, returning ``None`` while the media is still generating."""
+        current_url = _with_alr_yes(url) if add_alr else url
+        for _ in range(_MEDIA_URL_FOLLOW_LIMIT):
+            response = await req_client.get(current_url, headers=Headers.REFERER.value)
+            if verbose:
+                logger.debug(
+                    f"HTTP Request: GET {current_url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+                )
 
-        if response.status_code == 200:
-            path_obj_file = Path(filename)
-            if not path_obj_file.suffix:
+            if response.status_code == 206:
+                return None
+            if response.status_code == 200:
                 content_type = (
                     response.headers.get("content-type", "").split(";")[0].strip().lower()
                 )
-                ext = mimetypes.guess_extension(content_type) or default_ext
-                filename = f"{filename}{ext}"
+                if content_type == "text/plain":
+                    next_url = response.text.strip() if isinstance(response.text, str) else ""
+                    resolved_url = urljoin(current_url, next_url) if next_url else ""
+                    if (
+                        next_url
+                        and resolved_url != current_url
+                        and urlsplit(resolved_url).scheme in ("http", "https")
+                    ):
+                        current_url = resolved_url
+                        continue
+                    return None
 
-            dest = path_obj / filename
-            dest.write_bytes(response.content)
+                path_obj_file = Path(filename)
+                if not path_obj_file.suffix:
+                    ext = mimetypes.guess_extension(content_type) or default_ext
+                    filename = f"{filename}{ext}"
 
+                dest = path_obj / filename
+                dest.write_bytes(response.content)
+
+                if verbose:
+                    logger.info(f"File saved as {dest.resolve()}")
+
+                return str(dest.resolve())
+            raise HTTPError(f"Error downloading file: {response.status_code} {response.reason}")
+        return None
+
+    @staticmethod
+    async def _download_until_ready(
+        req_client: AsyncSession,
+        url: str,
+        path_obj: Path,
+        filename: str,
+        default_ext: str,
+        verbose: bool,
+        *,
+        label: str,
+        add_alr: bool = False,
+    ) -> str:
+        for attempt in range(_MEDIA_POLL_MAX_ATTEMPTS):
+            path = await Video._download_file(
+                req_client,
+                url,
+                path_obj,
+                filename,
+                default_ext,
+                verbose,
+                add_alr=add_alr,
+            )
+            if path is not None:
+                return path
+            if attempt + 1 >= _MEDIA_POLL_MAX_ATTEMPTS:
+                break
             if verbose:
-                logger.info(f"File saved as {dest.resolve()}")
-
-            return str(dest.resolve())
-        if response.status_code == 206:
-            return "206"
-        raise HTTPError(f"Error downloading file: {response.status_code} {response.reason}")
+                logger.info(f"{label} still generating, retrying in {_MEDIA_POLL_INTERVAL:g}s...")
+            await asyncio.sleep(_MEDIA_POLL_INTERVAL)
+        raise HTTPError(f"{label} was not ready after {_MEDIA_POLL_MAX_ATTEMPTS} attempts.")
 
 
 class GeneratedVideo(Video):
@@ -189,16 +255,17 @@ class GeneratedVideo(Video):
                 if verbose:
                     logger.warning(f"Failed to save thumbnail: {e}")
 
-        while True:
-            video_path = await self._download_file(
-                req_client, self.url, path_obj, filename, ".mp4", verbose
-            )
-
-            if video_path != "206":
-                return {"video": video_path, "video_thumbnail": thumb_path}
-            if verbose:
-                logger.info("Video still generating (206), retrying in 10s...")
-            await asyncio.sleep(10)
+        video_path = await self._download_until_ready(
+            req_client,
+            self.url,
+            path_obj,
+            filename,
+            ".mp4",
+            verbose,
+            label="Video",
+            add_alr=True,
+        )
+        return {"video": video_path, "video_thumbnail": thumb_path}
 
 
 class GeneratedMedia(GeneratedVideo):
@@ -343,14 +410,18 @@ class GeneratedMedia(GeneratedVideo):
         ext: str,
         verbose: bool,
         key: str,
-    ) -> tuple[str, str | None]:
-        while True:
-            path = await Video._download_file(req_client, url, path_obj, filename, ext, verbose)
-            if path != "206":
-                return key, path
-            if verbose:
-                logger.info(f"Media ({key}) still generating (206), retrying in 10s...")
-            await asyncio.sleep(10)
+    ) -> tuple[str, str]:
+        path = await Video._download_until_ready(
+            req_client,
+            url,
+            path_obj,
+            filename,
+            ext,
+            verbose,
+            label=f"Media ({key})",
+            add_alr=True,
+        )
+        return key, path
 
     @staticmethod
     async def _download_thumbnail(

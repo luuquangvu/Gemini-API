@@ -17,11 +17,13 @@ from .load_browser_cookies import load_browser_cookies
 from .logger import logger, set_log_level
 from .parsing import (
     extract_json_from_response,
+    extract_json_payload_from_response,
     get_delta_by_fp_len,
     get_field,
     get_nested_value,
     get_rich_content_field,
     get_sparse_bundle,
+    iter_nested,
     StreamingFrameParser,
 )
 from .rotate_1psidts import (

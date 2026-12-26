@@ -3,17 +3,7 @@ from typing import Any
 from gemini_webapi.constants import Field
 
 from .citation import extract_citations
-from .parsing import get_field, get_nested_value, get_rich_content_field
-
-
-def _iter_nested(data: Any):
-    yield data
-    if isinstance(data, list):
-        for item in data:
-            yield from _iter_nested(item)
-    elif isinstance(data, dict):
-        for item in data.values():
-            yield from _iter_nested(item)
+from .parsing import get_field, get_nested_value, get_rich_content_field, iter_nested
 
 
 def _find_first_string(data: Any, *, exclude: set[str] | None = None) -> str | None:
@@ -21,7 +11,7 @@ def _find_first_string(data: Any, *, exclude: set[str] | None = None) -> str | N
     return next(
         (
             item
-            for item in _iter_nested(data)
+            for item in iter_nested(data)
             if isinstance(item, str) and item and item not in exclude
         ),
         None,

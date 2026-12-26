@@ -304,19 +304,17 @@ class StreamingFrameParser:
             idx += 1
 
 
-def extract_json_from_response(text: str) -> list:
-    """Extract and normalize JSON content from a Google API response.
+def extract_json_payload_from_response(text: str) -> Any:
+    """Extract JSON content from a Google API response preserving its shape.
 
-    Length-prefixed responses are parsed through the same incremental frame
-    parser used by streaming code so frame parsing behavior stays centralized.
+    Handles anti-XSSI prefixes, length-prefixed frames, raw JSON, and NDJSON.
     """
     if not isinstance(text, str):
         raise TypeError(
             f"Input text is expected to be a string, got {type(text).__name__} instead."
         )
 
-    content = text
-    content = content.removeprefix(_XSSI_PREFIX)
+    content = text.removeprefix(_XSSI_PREFIX)
     content = content.lstrip()
 
     if content and (content[0].isdigit() or content.startswith(_XSSI_PREFIX)):
@@ -329,8 +327,8 @@ def extract_json_from_response(text: str) -> list:
     # Extract the entire content if parsing by frames failed
     content_stripped = content.strip()
     with contextlib.suppress(msgspec.DecodeError):
-        parsed = msgspec.json.decode(content_stripped)
-        return parsed if isinstance(parsed, list) else [parsed]
+        return msgspec.json.decode(content_stripped)
+
     # Extract with NDJSON
     collected_lines = []
     for line in content_stripped.splitlines():
@@ -352,3 +350,24 @@ def extract_json_from_response(text: str) -> list:
         return collected_lines
 
     raise ValueError("Could not find a valid JSON object or array in the response.")
+
+
+def extract_json_from_response(text: str) -> list:
+    """Extract and normalize JSON content from a Google API response.
+
+    Length-prefixed responses are parsed through the same incremental frame
+    parser used by streaming code so frame parsing behavior stays centralized.
+    """
+    parsed = extract_json_payload_from_response(text)
+    return parsed if isinstance(parsed, list) else [parsed]
+
+
+def iter_nested(data: Any):
+    """Yield a value and every nested list value or dict value."""
+    yield data
+    if isinstance(data, list):
+        for item in data:
+            yield from iter_nested(item)
+    elif isinstance(data, dict):
+        for item in data.values():
+            yield from iter_nested(item)

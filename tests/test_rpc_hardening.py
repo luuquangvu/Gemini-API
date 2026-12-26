@@ -23,7 +23,7 @@ from gemini_webapi.constants import (
     AccountStatus,
     Endpoint,
 )
-from gemini_webapi.exceptions import APIError, AuthError
+from gemini_webapi.exceptions import APIError, AuthError, UsageLimitExceededError
 from gemini_webapi.types import AvailableModel, ChatInfo, RPCData
 from gemini_webapi.utils.botguard import (
     BotGuardProvider,
@@ -140,7 +140,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
                     not disabled,
                     True,
                 ]
-            return json.dumps([[None, GRPC.GET_USER_STATUS, json.dumps(payload)]])
+            return json.dumps([["wrb.fr", GRPC.GET_USER_STATUS, json.dumps(payload)]])
 
         for disabled, expected in ((False, False), (True, True), (None, None)):
             client = GeminiClient()
@@ -169,7 +169,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
                 text=json.dumps(
                     [
                         [
-                            None,
+                            "wrb.fr",
                             GRPC.READ_USER_PREFERENCES,
                             json.dumps([preferences]),
                         ]
@@ -247,7 +247,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
     async def test_recent_chats_and_read_chat_use_live_payloads(self):
         client = GeminiClient()
         recent_response = _response(
-            text=json.dumps([[None, GRPC.LIST_CONVERSATIONS, "[null,null,[]]"]])
+            text=json.dumps([["wrb.fr", GRPC.LIST_CONVERSATIONS, "[null,null,[]]"]])
         )
         with patch.object(
             GeminiClient,
@@ -259,7 +259,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         recent_payload = json.loads(batch.call_args.args[0][0].payload)
         assert recent_payload == [26, None, [None, None, 1, None, None, None, None, None, None, 1]]
 
-        read_response = _response(text=json.dumps([[None, GRPC.LIST_CONVERSATION_TURNS, "[]"]]))
+        read_response = _response(text=json.dumps([["wrb.fr", GRPC.LIST_CONVERSATION_TURNS, "[]"]]))
         with patch.object(
             GeminiClient,
             "_batch_execute",
@@ -431,10 +431,24 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         assert error is not None
         assert "network down" in str(error)
 
-    async def test_read_chat_reject_code_marks_unauthenticated(self):
+    async def test_read_chat_unauthenticated_code_marks_unauthenticated(self):
         client = GeminiClient()
         response = _response(
-            text=json.dumps([[None, GRPC.LIST_CONVERSATION_TURNS, None, None, None, [7]]])
+            text=json.dumps([["wrb.fr", GRPC.LIST_CONVERSATION_TURNS, None, None, None, [16]]])
+        )
+        error: AuthError | None = None
+        with patch.object(GeminiClient, "_batch_execute", AsyncMock(return_value=response)):
+            try:
+                await client.read_chat("c_denied")
+            except AuthError as e:
+                error = e
+        assert error is not None
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    async def test_read_chat_permission_denied_does_not_mark_unauthenticated(self):
+        client = GeminiClient()
+        response = _response(
+            text=json.dumps([["wrb.fr", GRPC.LIST_CONVERSATION_TURNS, None, None, None, [7]]])
         )
         error: APIError | None = None
         with patch.object(GeminiClient, "_batch_execute", AsyncMock(return_value=response)):
@@ -444,7 +458,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
                 error = e
         assert error is not None
         assert "Permission denied" in str(error)
-        assert client.account_status == AccountStatus.UNAUTHENTICATED
+        assert client.account_status == AccountStatus.AVAILABLE
 
     async def test_delete_chat_checks_rpc_and_updates_cached_list(self):
         client = GeminiClient()
@@ -469,7 +483,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         client = GeminiClient()
         client._recent_chats = [ChatInfo(cid="c_keep", title="Keep", timestamp=1.0)]
         response = _response(
-            text=json.dumps([[None, GRPC.DELETE_CONVERSATION, None, None, None, [7]]])
+            text=json.dumps([["wrb.fr", GRPC.DELETE_CONVERSATION, None, None, None, [7]]])
         )
         batch = AsyncMock(return_value=response)
         with patch.object(GeminiClient, "_batch_execute", batch):
@@ -486,12 +500,16 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
     async def test_sync_activity_reads_the_heartbeat_refusal(self):
         client = GeminiClient()
         assert client.account_status == AccountStatus.AVAILABLE
-        # [null, "otAQ7b", null, null, null, [7]] is a refused RPC: permission denied.
-        refusal = json.dumps([[None, GRPC.READ_USER_PREFERENCES, None, None, None, [7]]])
+        refusal = json.dumps([["wrb.fr", GRPC.READ_USER_PREFERENCES, None, None, None, [16]]])
         with patch.object(
             GeminiClient, "_batch_execute", AsyncMock(return_value=_response(text=refusal))
         ):
-            await client._sync_activity()
+            try:
+                await client._sync_activity()
+            except AuthError:
+                pass
+            else:
+                self.fail("sync_activity did not raise AuthError")
 
         assert client.account_status == AccountStatus.UNAUTHENTICATED
 
@@ -643,28 +661,45 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         assert sleeps == [0.0, 1200.0, 600.0, 600.0]
         assert rotate.await_count == 3
 
-    async def test_batch_execute_auth_status_marks_unauthenticated(self):
-        for status_code in (401,):
-            client = GeminiClient()
-            client._running = True
-            response = _response()
-            response.status_code = status_code
-            session = MagicMock(spec=AsyncSession)
-            session.post = AsyncMock(return_value=response)
-            client.client = session
-            raised: AuthError | None = None
-            with patch.object(GeminiClient, "close", AsyncMock()) as close:
-                try:
-                    await client._batch_execute(
-                        [RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[1]")]
-                    )
-                except AuthError as exc:
-                    raised = exc
+    async def test_batch_execute_http_401_marks_unauthenticated(self):
+        client = GeminiClient()
+        client._running = True
+        response = _response()
+        response.status_code = 401
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=response)
+        client.client = session
+        raised: AuthError | None = None
+        with patch.object(GeminiClient, "close", AsyncMock()) as close:
+            try:
+                await client._batch_execute([RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[1]")])
+            except AuthError as exc:
+                raised = exc
 
-            assert raised is not None
-            assert str(status_code) in str(raised)
-            assert client.account_status == AccountStatus.UNAUTHENTICATED
-            close.assert_awaited_once()
+        assert raised is not None
+        assert "401" in str(raised)
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+        assert close.await_count >= 1
+
+    async def test_batch_execute_http_403_is_transport_api_error(self):
+        client = GeminiClient()
+        client._running = True
+        response = _response()
+        response.status_code = 403
+        session = MagicMock(spec=AsyncSession)
+        session.post = AsyncMock(return_value=response)
+        client.client = session
+        raised: APIError | None = None
+        with patch.object(GeminiClient, "close", AsyncMock()) as close:
+            try:
+                await client._batch_execute([RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[1]")])
+            except APIError as exc:
+                raised = exc
+
+        assert raised is not None
+        assert raised.status_code == 403
+        assert client.account_status == AccountStatus.AVAILABLE
+        assert close.await_count >= 1
 
     async def test_batch_execute_uses_initial_headers_before_model_loaded(self):
         client = GeminiClient()
@@ -746,7 +781,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
         assert raised.status_code == 400
         assert client.account_status == AccountStatus.AVAILABLE
 
-    async def test_upload_auth_error_marks_generate_content_unauthenticated(self):
+    async def test_upload_error_does_not_mark_generate_content_unauthenticated(self):
         client = GeminiClient()
         client.client = MagicMock(spec=AsyncSession)
         sync = AsyncMock()
@@ -754,18 +789,18 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             patch.object(GeminiClient, "_sync_activity", sync),
             patch(
                 "gemini_webapi.client.upload_file",
-                AsyncMock(side_effect=AuthError("upload denied")),
+                AsyncMock(side_effect=APIError("upload denied")),
             ),
         ):
             try:
                 await client.generate_content("hi", files=[b"data"])
-            except AuthError:
+            except APIError:
                 pass
             else:
-                self.fail("generate_content did not raise AuthError")
+                self.fail("generate_content did not raise APIError")
 
         sync.assert_not_awaited()
-        assert client.account_status == AccountStatus.UNAUTHENTICATED
+        assert client.account_status == AccountStatus.AVAILABLE
 
     async def test_upload_auth_error_passes_client_pctx_to_upload_file(self):
         for stream in (False, True):
@@ -794,7 +829,7 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             )
             assert upload.await_args.kwargs["authuser"] == 2
 
-    async def test_upload_auth_error_marks_generate_content_stream_unauthenticated(self):
+    async def test_upload_error_marks_generate_content_stream_not_unauthenticated(self):
         client = GeminiClient()
         client.client = MagicMock(spec=AsyncSession)
         sync = AsyncMock()
@@ -802,19 +837,19 @@ class TestProtocolHardening(unittest.IsolatedAsyncioTestCase):
             patch.object(GeminiClient, "_sync_activity", sync),
             patch(
                 "gemini_webapi.client.upload_file",
-                AsyncMock(side_effect=AuthError("upload denied")),
+                AsyncMock(side_effect=APIError("upload denied")),
             ),
         ):
             try:
                 async for _chunk in client.generate_content_stream("hi", files=[b"data"]):
                     pass
-            except AuthError:
+            except APIError:
                 pass
             else:
-                self.fail("generate_content_stream did not raise AuthError")
+                self.fail("generate_content_stream did not raise APIError")
 
         sync.assert_not_awaited()
-        assert client.account_status == AccountStatus.UNAUTHENTICATED
+        assert client.account_status == AccountStatus.AVAILABLE
 
 
 class TestSignInGuard(unittest.TestCase):
@@ -1124,12 +1159,12 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
 
             new_ts, interval = await rotate_1psidts(session, base_psid="psid")
             assert new_ts == "new-ts"
-            assert interval is None
+            assert interval == 1200.0
             jar.set("__Secure-1PSIDTS", "stale-ts", domain=".google.com", secure=True)
             new_ts, remaining = await rotate_1psidts(session, base_psid="psid")
             assert new_ts == "new-ts"
             assert remaining is not None
-            assert 0 < remaining <= 600
+            assert 0 < remaining <= 1200
             session.get.assert_awaited_once()
             assert session.post.await_count == 1
             assert extract_cookie_value(jar, "__Secure-1PSIDTS") == "new-ts"
@@ -1209,12 +1244,9 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             session.get = AsyncMock(return_value=_rotation_page())
             session.post = AsyncMock(return_value=response)
             started_at = time.time()
-            raised: HTTPError | None = None
-            try:
-                await rotate_1psidts(session, base_psid="psid")
-            except HTTPError as exc:
-                raised = exc
-            assert raised is not None
+            cookie, interval = await rotate_1psidts(session, base_psid="psid")
+            assert cookie == "old-ts"
+            assert interval == 1200.0
 
             cache_file = get_cookies_cache_path(base_psid="psid")
             assert cache_file is not None
@@ -1303,7 +1335,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
 
         await check_interval(')]}\'\n\n[["identity.hfcr",600],["di",8]]', 600.0)
         await check_interval(')]}\'\n\n[["identity.hfcr",30],["di",8]]', 60.0)
-        await check_interval("not-json", None)
+        await check_interval("not-json", 1200.0)
 
     async def test_rotation_matches_live_page_params_headers_and_body(self):
         with (
@@ -1381,7 +1413,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             assert headers["Sec-Fetch-Mode"] == "same-origin"
             assert headers["Sec-Fetch-Site"] == "same-origin"
 
-    async def test_auth_status_from_rotation_raises_auth_error(self):
+    async def test_auth_status_from_rotation_backs_off_without_auth_error(self):
         for status_code in (401,):
             with (
                 tempfile.TemporaryDirectory() as directory,
@@ -1392,21 +1424,18 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             ):
                 jar = Cookies()
                 jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+                jar.set("__Secure-1PSIDTS", "old-ts", domain=".google.com", secure=True)
                 response = MagicMock(spec=Response)
                 response.status_code = status_code
                 session = MagicMock(spec=AsyncSession)
                 session.cookies = jar
                 session.get = AsyncMock(return_value=_rotation_page())
                 session.post = AsyncMock(return_value=response)
-                raised: AuthError | None = None
-                try:
-                    await rotate_1psidts(session, base_psid="psid")
-                except AuthError as exc:
-                    raised = exc
-                assert raised is not None
-                assert str(status_code) in str(raised)
+                cookie, interval = await rotate_1psidts(session, base_psid="psid")
+                assert cookie == "old-ts"
+                assert interval == 1200.0
 
-    async def test_forbidden_status_from_rotation_is_not_auth_error(self):
+    async def test_forbidden_status_from_rotation_backs_off_without_error(self):
         with (
             tempfile.TemporaryDirectory() as directory,
             patch(
@@ -1416,6 +1445,7 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
         ):
             jar = Cookies()
             jar.set("__Secure-1PSID", "psid", domain=".google.com", secure=True)
+            jar.set("__Secure-1PSIDTS", "old-ts", domain=".google.com", secure=True)
             response = MagicMock(spec=Response)
             response.status_code = 403
             response.raise_for_status = MagicMock(side_effect=HTTPError("403 Forbidden"))
@@ -1423,14 +1453,9 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
             session.cookies = jar
             session.get = AsyncMock(return_value=_rotation_page())
             session.post = AsyncMock(return_value=response)
-            raised: HTTPError | None = None
-            try:
-                await rotate_1psidts(session, base_psid="psid")
-            except AuthError:
-                raise AssertionError("unexpected AuthError") from None
-            except HTTPError as exc:
-                raised = exc
-            assert raised is not None
+            cookie, interval = await rotate_1psidts(session, base_psid="psid")
+            assert cookie == "old-ts"
+            assert interval == 1200.0
 
     async def test_cancelled_rotation_releases_lock_acquired_by_worker(self):
         started = threading.Event()
@@ -1577,19 +1602,19 @@ class TestCookieCacheRotation(unittest.IsolatedAsyncioTestCase):
 
 
 class TestUploadAuth(unittest.IsolatedAsyncioTestCase):
-    async def test_auth_status_from_upload_raises_auth_error(self):
-        for status_code in (401,):
+    async def test_non_success_status_from_upload_raises_api_error(self):
+        for status_code in (201, 206, 401, 403):
             response = MagicMock(spec=Response)
             response.status_code = status_code
             session = MagicMock(spec=AsyncSession)
             session.post = AsyncMock(return_value=response)
-            raised: AuthError | None = None
+            raised: APIError | None = None
             try:
                 await upload_file(b"hello", client=session, push_id="feeds/test")
-            except AuthError as exc:
+            except APIError as exc:
                 raised = exc
             assert raised is not None
-            assert str(status_code) in str(raised)
+            assert raised.status_code == status_code
 
     async def test_upload_sends_client_pctx_header_when_present(self):
         response = MagicMock(spec=Response)
@@ -1675,20 +1700,20 @@ class TestUploadAuth(unittest.IsolatedAsyncioTestCase):
             == "https://push.clients6.google.com/upload/?upload_id=abc&authuser=2"
         )
 
-    async def test_forbidden_status_from_upload_is_not_auth_error(self):
+    async def test_forbidden_status_from_upload_raises_api_error(self):
         response = MagicMock(spec=Response)
         response.status_code = 403
-        response.raise_for_status = MagicMock(side_effect=HTTPError("403 Forbidden"))
         session = MagicMock(spec=AsyncSession)
         session.post = AsyncMock(return_value=response)
-        raised: HTTPError | None = None
+        raised: APIError | None = None
         try:
             await upload_file(b"hello", client=session, push_id="feeds/test")
         except AuthError:
             raise AssertionError("unexpected AuthError") from None
-        except HTTPError as exc:
+        except APIError as exc:
             raised = exc
         assert raised is not None
+        assert raised.status_code == 403
 
 
 class TestBrowserCacheLookup(unittest.IsolatedAsyncioTestCase):
@@ -2574,3 +2599,177 @@ class TestArtifacts(unittest.TestCase):
         text = "before http://googleusercontent.com/image_generation_content/0_974 after"
 
         assert ARTIFACTS_RE.sub("", text) == "before  after"
+
+
+class TestBatchexecuteErrorParsing(unittest.TestCase):
+    def test_bard_error_uses_first_matching_detail_and_domain_code(self):
+        part = [
+            "wrb.fr",
+            GRPC.READ_USER_PREFERENCES,
+            None,
+            None,
+            None,
+            [
+                8,
+                "Resource exhausted",
+                [
+                    ["type.googleapis.com/google.rpc.ErrorInfo", {"reason": "OTHER"}],
+                    [
+                        "type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",
+                        [1030, None, "Hạn mức đã hết"],
+                    ],
+                ],
+            ],
+            "generic",
+        ]
+        client = GeminiClient()
+        raised: UsageLimitExceededError | None = None
+        try:
+            list(client._parse_rpc_results(json.dumps([part]), GRPC.READ_USER_PREFERENCES))
+        except UsageLimitExceededError as exc:
+            raised = exc
+        assert raised is not None
+        assert raised.code == 1030
+        assert "Hạn mức đã hết" in str(raised)
+
+    def test_body_takes_precedence_over_status_error(self):
+        part = [
+            "wrb.fr",
+            GRPC.READ_USER_PREFERENCES,
+            json.dumps({"ok": True}),
+            None,
+            None,
+            [16],
+            "generic",
+        ]
+        client = GeminiClient()
+        bodies = list(client._parse_rpc_results(json.dumps([part]), GRPC.READ_USER_PREFERENCES))
+        assert bodies == [{"ok": True}]
+        assert client.account_status == AccountStatus.AVAILABLE
+
+    def test_bard_error_1016_marks_unauthenticated(self):
+        part = [
+            "wrb.fr",
+            GRPC.READ_USER_PREFERENCES,
+            None,
+            None,
+            None,
+            [
+                0,
+                None,
+                [
+                    [
+                        "type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",
+                        [1016, None, "Please sign in"],
+                    ]
+                ],
+            ],
+            "generic",
+        ]
+        client = GeminiClient()
+        raised: AuthError | None = None
+        try:
+            list(client._parse_rpc_results(json.dumps([part]), GRPC.READ_USER_PREFERENCES))
+        except AuthError as exc:
+            raised = exc
+        assert raised is not None
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    def test_executor_error_frame_raises_api_error(self):
+        part = ["er", None, "boom", None, None, None, None, None, None, None]
+        client = GeminiClient()
+        raised: APIError | None = None
+        try:
+            list(client._parse_rpc_results(json.dumps([part]), GRPC.READ_USER_PREFERENCES))
+        except APIError as exc:
+            raised = exc
+        assert raised is not None
+        assert "RPC executor service threw an error [boom]!" in str(raised)
+
+    def test_executor_error_frame_16_marks_unauthenticated(self):
+        part = ["er", None, "boom", None, None, None, None, None, None, 16]
+        client = GeminiClient()
+        raised: AuthError | None = None
+        try:
+            list(client._parse_rpc_results(json.dumps([part]), GRPC.READ_USER_PREFERENCES))
+        except AuthError as exc:
+            raised = exc
+        assert raised is not None
+        assert client.account_status == AccountStatus.UNAUTHENTICATED
+
+    def test_empty_string_body_takes_precedence_over_status(self):
+        part = ["wrb.fr", GRPC.READ_USER_PREFERENCES, "", None, None, [16], "generic"]
+        client = GeminiClient()
+        bodies = list(client._parse_rpc_results(json.dumps([part]), GRPC.READ_USER_PREFERENCES))
+        assert bodies == []
+        assert client.account_status == AccountStatus.AVAILABLE
+
+    def test_jspb_reset_extension_is_parsed_for_quota_error(self):
+        part = [
+            "wrb.fr",
+            GRPC.READ_USER_PREFERENCES,
+            None,
+            None,
+            None,
+            [
+                0,
+                None,
+                [
+                    [
+                        "type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",
+                        [1030, None, "Hạn mức đã hết"],
+                    ]
+                ],
+                {"1002": [[1797480000, 0]]},
+            ],
+            "generic",
+        ]
+        client = GeminiClient()
+        raised: UsageLimitExceededError | None = None
+        try:
+            list(client._parse_rpc_results(json.dumps([part]), GRPC.READ_USER_PREFERENCES))
+        except UsageLimitExceededError as exc:
+            raised = exc
+        assert raised is not None
+        assert raised.reset_time is not None
+        assert raised.reset_time.timestamp() == 1797480000
+
+    def test_malformed_reset_timestamp_does_not_crash(self):
+        part = [
+            "wrb.fr",
+            GRPC.READ_USER_PREFERENCES,
+            None,
+            None,
+            None,
+            [
+                0,
+                None,
+                [
+                    [
+                        "type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",
+                        [1030, None, "Hạn mức đã hết"],
+                    ]
+                ],
+                {"1002": [["bad", 0]]},
+            ],
+            "generic",
+        ]
+        client = GeminiClient()
+        raised: UsageLimitExceededError | None = None
+        try:
+            list(client._parse_rpc_results(json.dumps([part]), GRPC.READ_USER_PREFERENCES))
+        except UsageLimitExceededError as exc:
+            raised = exc
+        assert raised is not None
+        assert raised.reset_time is None
+
+    def test_short_status_list_is_handled_without_index_error(self):
+        part = ["wrb.fr", GRPC.READ_USER_PREFERENCES, None, None, None, [7], "generic"]
+        client = GeminiClient()
+        raised: APIError | None = None
+        try:
+            list(client._parse_rpc_results(json.dumps([part]), GRPC.READ_USER_PREFERENCES))
+        except APIError as exc:
+            raised = exc
+        assert raised is not None
+        assert client.account_status == AccountStatus.AVAILABLE

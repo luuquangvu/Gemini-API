@@ -11,14 +11,14 @@ from curl_cffi.requests import Response
 from gemini_webapi import GeminiClient
 from gemini_webapi.components.skill_mixin import _skill_upload_url
 from gemini_webapi.constants import GRPC, AccountStatus
-from gemini_webapi.exceptions import APIError, AuthError
+from gemini_webapi.exceptions import APIError
 from gemini_webapi.types import Skill, SkillJar
 
 
 def _rpc_response(rpcid: GRPC, body: object) -> MagicMock:
     response = MagicMock(spec=Response)
     response.status_code = 200
-    response.text = json.dumps([[None, rpcid, json.dumps(body), None, None, None, "generic"]])
+    response.text = json.dumps([["wrb.fr", rpcid, json.dumps(body), None, None, None, "generic"]])
     return response
 
 
@@ -162,7 +162,7 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
     async def test_delete_skill_raises_and_keeps_cache_when_rpc_rejected(self):
         refused = MagicMock(spec=Response)
         refused.status_code = 200
-        refused.text = json.dumps([[None, GRPC.DELETE_MANAGED_SKILL, None, None, None, [7]]])
+        refused.text = json.dumps([["wrb.fr", GRPC.DELETE_MANAGED_SKILL, None, None, None, [7]]])
         client = GeminiClient()
         skill = Skill(id="skill_1", name="my-skill")
         client._skills = SkillJar([(skill.id, skill)])
@@ -194,21 +194,22 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
         assert raised is not None
         assert session.post.await_count == 1
 
-    async def test_skill_upload_auth_status_marks_unauthenticated(self):
-        start_response = MagicMock(spec=Response)
-        start_response.status_code = 401
-        client = GeminiClient()
-        session = MagicMock()
-        session.post = AsyncMock(return_value=start_response)
-        client.client = session
-        raised: AuthError | None = None
-        try:
-            await client._upload_skill_archive("my-skill.zip", b"PK")
-        except AuthError as exc:
-            raised = exc
-        assert raised is not None
-        assert "401" in str(raised)
-        assert client.account_status == AccountStatus.UNAUTHENTICATED
+    async def test_skill_upload_status_errors_raise_api_error_without_auth_mark(self):
+        for start_status in (401, 403):
+            start_response = MagicMock(spec=Response)
+            start_response.status_code = start_status
+            client = GeminiClient()
+            session = MagicMock()
+            session.post = AsyncMock(return_value=start_response)
+            client.client = session
+            raised: APIError | None = None
+            try:
+                await client._upload_skill_archive("my-skill.zip", b"PK")
+            except APIError as exc:
+                raised = exc
+            assert raised is not None
+            assert "401" in str(raised) or "403" in str(raised)
+            assert client.account_status == AccountStatus.AVAILABLE
 
         start_response = MagicMock(spec=Response)
         start_response.status_code = 200
@@ -216,7 +217,7 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
             "x-goog-upload-url": "https://contribution.usercontent.google.com/upload/next"
         }
         finalize_response = MagicMock(spec=Response)
-        finalize_response.status_code = 403
+        finalize_response.status_code = 401
         client = GeminiClient()
         session = MagicMock()
         session.post = AsyncMock(side_effect=[start_response, finalize_response])
@@ -227,7 +228,7 @@ class TestSkillMixin(unittest.IsolatedAsyncioTestCase):
         except APIError as exc:
             raised_api = exc
         assert raised_api is not None
-        assert raised_api.status_code == 403
+        assert raised_api.status_code == 401
         assert client.account_status == AccountStatus.AVAILABLE
 
     async def test_upload_skill_archive_scopes_authuser(self):
